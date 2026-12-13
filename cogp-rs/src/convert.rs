@@ -9,8 +9,10 @@ use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use clap::Args;
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
-use parquet::arrow::{ArrowWriter, ProjectionMask};
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
+};
+use parquet::arrow::{parquet_to_arrow_schema, ArrowWriter, ProjectionMask};
 use parquet::basic::ZstdLevel;
 use parquet::basic::{Compression, Encoding};
 use parquet::file::metadata::KeyValue;
@@ -42,7 +44,7 @@ use crate::wkb_simplify::{
 
 #[derive(Args)]
 pub struct ConvertArgs {
-    /// Input GeoParquet 1.x file
+    /// Input GeoParquet 1.x or 2.0 file
     pub input: PathBuf,
     /// Output COGP file
     pub output: PathBuf,
@@ -349,7 +351,8 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         File::open(&args.input).with_context(|| format!("opening {}", args.input.display()))?;
     // Footer parsed once; both streaming passes below reuse it via
     // `new_with_metadata`, and each pass opens its own file handle.
-    let arrow_meta = ArrowReaderMetadata::load(&file, Default::default())?;
+    let arrow_meta =
+        with_parquet_geometry_types(ArrowReaderMetadata::load(&file, Default::default())?)?;
     drop(file);
 
     let input_schema = arrow_meta.schema().clone();
@@ -675,9 +678,15 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         .set_compression(Compression::ZSTD(ZstdLevel::try_new(args.zstd_level)?))
         .set_max_row_group_row_count(Some(args.row_group_size))
         .set_statistics_enabled(EnabledStatistics::Chunk)
+        // Min/max of WKB bytes are useless. A native geometry column instead
+        // records its bounding box and geometry types per row group.
         .set_column_statistics_enabled(
             ColumnPath::from(geom_col_name.as_str()),
-            EnabledStatistics::None,
+            if is_native_geometry(input_schema.field(geom_col_idx)) {
+                EnabledStatistics::Chunk
+            } else {
+                EnabledStatistics::None
+            },
         );
     let bbox_paths = [
         &output_covering.bbox.xmin,
@@ -970,6 +979,44 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         lod_meta.levels.len()
     );
     Ok(())
+}
+
+fn is_native_geometry(field: &Field) -> bool {
+    field.extension_type_name() == Some("geoarrow.wkb")
+}
+
+/// Keep each column's Parquet type: native `GEOMETRY`/`GEOGRAPHY` (GeoParquet 2.0)
+/// stays native, plain WKB `BYTE_ARRAY` (GeoParquet 1.x) stays plain. arrow-rs
+/// writes the native type for `geoarrow.wkb` fields, but reads that annotation
+/// from an embedded Arrow schema when there is one, which need not match the
+/// Parquet type. Take it from the Parquet type instead.
+fn with_parquet_geometry_types(meta: ArrowReaderMetadata) -> Result<ArrowReaderMetadata> {
+    let parquet_schema =
+        parquet_to_arrow_schema(meta.metadata().file_metadata().schema_descr(), None)?;
+    let fields: Vec<Field> = meta
+        .schema()
+        .fields()
+        .iter()
+        .zip(parquet_schema.fields())
+        .map(|(field, parquet_field)| {
+            let native = is_native_geometry(parquet_field);
+            let mut metadata = field.metadata().clone();
+            if native || is_native_geometry(field) {
+                for key in ["ARROW:extension:name", "ARROW:extension:metadata"] {
+                    match parquet_field.metadata().get(key).filter(|_| native) {
+                        Some(value) => metadata.insert(key.to_string(), value.clone()),
+                        None => metadata.remove(key),
+                    };
+                }
+            }
+            field.as_ref().clone().with_metadata(metadata)
+        })
+        .collect();
+    let schema = Schema::new_with_metadata(fields, meta.schema().metadata().clone());
+    Ok(ArrowReaderMetadata::try_new(
+        meta.metadata().clone(),
+        ArrowReaderOptions::new().with_schema(Arc::new(schema)),
+    )?)
 }
 
 #[derive(Clone, Debug)]

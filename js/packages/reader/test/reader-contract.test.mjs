@@ -234,3 +234,17 @@ test('toGeoJSON and toMvt accept a CogpBatch as is', async () => {
   assert.throws(() => toGeoJSON(noGeometry), /no geometry/);
   assert.throws(() => toMvt(noGeometry, { z: 0, x: 0, y: 0 }), /no geometry/);
 });
+
+test('GeoParquet 2.0 native GEOMETRY columns read like WKB BYTE_ARRAY columns', async () => {
+  const { reader } = await openFixture('native-geometry');
+  assert.equal(reader.geo.version, '2.0.0');
+  const columns = ['id', 'geometry'];
+  const rows = await readRecords(reader, { columns });
+  assert.equal(rows.length, 40);
+  assert.ok(rows.every(row => row.geometry.type === 'Polygon' && row.geometry.coordinates[0].length === 5));
+  // Feature 11 is the 0.5-degree square at (1, 1); the bbox covering still prunes.
+  const selected = await readRecords(reader, { columns, bbox: [1.2, 1.2, 1.3, 1.3] });
+  assert.deepEqual(selected.map(row => row.id), [11]);
+  const overview = await readRecords(reader, { columns, useOverview: true, maxLevel: 0 });
+  assert.ok(overview.length > 0 && overview.every(row => row.geometry.type === 'MultiPolygon'));
+});

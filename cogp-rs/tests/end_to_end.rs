@@ -65,11 +65,41 @@ impl Drop for TempDir {
 /// Build a small GeoParquet file with a Polygon column plus a string and int
 /// attribute, mirroring the shape of a real building / parcels dataset.
 fn write_input(path: &std::path::Path) {
-    let schema = Arc::new(Schema::new(vec![
+    write_versioned_input(path, "1.1.0");
+}
+
+/// GeoParquet 2.x stores geometry as the native Parquet `GEOMETRY` type, which
+/// arrow-rs maps to and from the `geoarrow.wkb` extension type.
+fn input_schema(version: &str) -> Arc<Schema> {
+    let mut geometry = Field::new("geometry", DataType::Binary, false);
+    if version.starts_with("2.") {
+        geometry.set_metadata(
+            [
+                ("ARROW:extension:name", "geoarrow.wkb"),
+                ("ARROW:extension:metadata", r#"{"crs":"OGC:CRS84"}"#),
+            ]
+            .map(|(key, value)| (key.to_string(), value.to_string())),
+        );
+    }
+    Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
         Field::new("name", DataType::Utf8, false),
-        Field::new("geometry", DataType::Binary, false),
-    ]));
+        geometry,
+    ]))
+}
+
+fn write_versioned_input(path: &std::path::Path, version: &str) {
+    write_input_with_arrow_schema(path, version, version);
+}
+
+/// `arrow_schema_version` selects the embedded Arrow schema, which other
+/// writers do not always keep in step with the Parquet geometry type.
+fn write_input_with_arrow_schema(
+    path: &std::path::Path,
+    version: &str,
+    arrow_schema_version: &str,
+) {
+    let schema = input_schema(version);
 
     // 40 polygons spread across a 4×10 grid; sizes vary so visibility
     // gating has something to do.
@@ -116,18 +146,25 @@ fn write_input(path: &std::path::Path) {
     );
     let geo = GeoMeta {
         lod: None,
-        version: "1.1.0".into(),
+        version: version.into(),
         primary_column: "geometry".into(),
         columns: cols,
     };
 
     let file = File::create(path).unwrap();
-    let props = parquet::file::properties::WriterProperties::builder().build();
-    let mut writer = ArrowWriter::try_new(file, schema, Some(props)).unwrap();
+    let options =
+        parquet::arrow::arrow_writer::ArrowWriterOptions::new().with_skip_arrow_metadata(true);
+    let mut writer = ArrowWriter::try_new_with_options(file, schema, options).unwrap();
     writer.write(&batch).unwrap();
     writer.append_key_value_metadata(KeyValue {
         key: GEO_METADATA_KEY.to_string(),
         value: Some(serde_json::to_string(&geo).unwrap()),
+    });
+    writer.append_key_value_metadata(KeyValue {
+        key: "ARROW:schema".to_string(),
+        value: Some(parquet::arrow::encode_arrow_schema(&input_schema(
+            arrow_schema_version,
+        ))),
     });
     writer.close().unwrap();
 }
@@ -356,6 +393,96 @@ fn convert_reader_validate_pipeline() {
             }
         }
         other => panic!("bbox must be a struct, got {other:?}"),
+    }
+}
+
+/// The primary geometry's Parquet logical type and geospatial statistics.
+fn geometry_column(
+    path: &std::path::Path,
+) -> (
+    Option<parquet::basic::LogicalType>,
+    Vec<Option<parquet::geospatial::statistics::GeospatialStatistics>>,
+) {
+    use parquet::file::reader::FileReader;
+    let reader =
+        parquet::file::reader::SerializedFileReader::new(File::open(path).unwrap()).unwrap();
+    let metadata = reader.metadata();
+    let schema = metadata.file_metadata().schema_descr();
+    let index = (0..schema.num_columns())
+        .find(|&index| schema.column(index).name() == "geometry")
+        .unwrap();
+    (
+        schema.column(index).logical_type_ref().cloned(),
+        metadata
+            .row_groups()
+            .iter()
+            .map(|group| group.column(index).geo_statistics().cloned())
+            .collect(),
+    )
+}
+
+#[test]
+fn geoparquet_2_input_keeps_native_geometry_type_and_statistics() {
+    let tmp = TempDir::new("geoparquet-2");
+    let input = tmp.path().join("input.parquet");
+    let output = tmp.path().join("native-geometry.parquet");
+    write_versioned_input(&input, "2.0.0");
+    let (input_type, _) = geometry_column(&input);
+    assert!(matches!(
+        input_type,
+        Some(parquet::basic::LogicalType::Geometry { .. })
+    ));
+
+    cogp::convert::run(convert_args(&input, &output)).unwrap();
+    cogp::validate::run(&output).unwrap();
+
+    let (output_type, statistics) = geometry_column(&output);
+    assert_eq!(output_type, input_type);
+    // Native statistics bound each row group even though the bbox covering,
+    // not the geometry column, carries the page-level statistics.
+    for group in &statistics {
+        let bbox = group.as_ref().unwrap().bounding_box().unwrap();
+        assert!(bbox.get_xmin() <= bbox.get_xmax() && bbox.get_ymin() <= bbox.get_ymax());
+    }
+    let reader = Reader::open(&output).unwrap();
+    assert_eq!(reader.geo_meta().version, "2.0.0");
+    assert!(reader.has_overviews());
+    let groups: Vec<usize> = (0..reader.num_row_groups()).collect();
+    let rows: usize = reader
+        .sync_batch_reader(File::open(&output).unwrap(), &groups)
+        .unwrap()
+        .map(|batch| {
+            let batch = batch.unwrap();
+            let geometry = batch.column_by_name("geometry").unwrap();
+            assert!(geometry.as_any().is::<BinaryArray>());
+            batch.num_rows()
+        })
+        .sum();
+    assert_eq!(rows, 40);
+
+    // The Parquet type decides, whatever the embedded Arrow schema claims:
+    // GeoParquet 1.x output stays an unannotated BYTE_ARRAY without statistics.
+    for (version, arrow_schema_version) in
+        [("1.1.0", "1.1.0"), ("1.1.0", "2.0.0"), ("2.0.0", "1.1.0")]
+    {
+        let converted = tmp.path().join("converted.parquet");
+        write_input_with_arrow_schema(&input, version, arrow_schema_version);
+        cogp::convert::run(convert_args(&input, &converted)).unwrap();
+        cogp::validate::run(&converted).unwrap();
+        let expected = if version == "2.0.0" {
+            (output_type.clone(), statistics.clone())
+        } else {
+            (None, vec![None; statistics.len()])
+        };
+        assert_eq!(geometry_column(&converted), expected, "{version}");
+    }
+
+    if let Some(directory) = std::env::var_os("COGP_TEST_FIXTURE_DIR") {
+        std::fs::copy(
+            &output,
+            PathBuf::from(directory).join("native-geometry.parquet"),
+        )
+        .unwrap();
     }
 }
 

@@ -4,6 +4,7 @@ use arrow::datatypes::{DataType, Field, Fields};
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
 use parquet::arrow::parquet_to_arrow_schema;
 use parquet::arrow::ProjectionMask;
+use parquet::basic::LogicalType;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::statistics::Statistics;
 use rayon::prelude::*;
@@ -86,6 +87,25 @@ pub fn check(path: &Path) -> Result<Report> {
         }
         if !column["geometry_types"].is_array() {
             errors.push(format!("`geo.columns.{name}.geometry_types` is required"));
+        }
+    }
+    // GeoParquet 2 moved geometry to the native Parquet types; 1.x allows either.
+    if geo.version.starts_with("2.") {
+        let root = file_meta.schema_descr().root_schema();
+        for name in geo.columns.keys() {
+            let native = root.get_fields().iter().any(|field| {
+                field.name() == name
+                    && matches!(
+                        field.get_basic_info().logical_type_ref(),
+                        Some(LogicalType::Geometry { .. } | LogicalType::Geography { .. })
+                    )
+            });
+            if !native {
+                errors.push(format!(
+                    "GeoParquet {} column `{name}` must be a Parquet GEOMETRY or GEOGRAPHY column",
+                    geo.version
+                ));
+            }
         }
     }
 

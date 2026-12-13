@@ -27,6 +27,10 @@ overview bounds. The producer writes MultiLineString overviews.
 exercise ordinary attributes named `overviews`, independent bbox roots, and
 missing statistics/covering.
 
+`native-geometry.parquet` is GeoParquet 2.0 producer output: 40 polygons in a
+native Parquet `GEOMETRY` column with geospatial statistics, next to the bbox
+covering and overviews.
+
 `attribute-encodings.parquet` covers dictionary-free `PLAIN` attribute encoding
 and `DELTA_BINARY_PACKED` overview integers with ZSTD compression, including
 nested nullable values, integer extremes, floats, strings, and binary. Rust

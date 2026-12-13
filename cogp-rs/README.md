@@ -32,7 +32,7 @@ The output COGP file itself is projection-agnostic — it can be consumed by
 any renderer regardless of projection. The defaults simply pick Resolutions tuned
 for a Web Mercator z0..=z17 pyramid of 512-pixel tiles (18 levels), as in
 MapLibre GL JS and deck.gl, since that's the most common viewer target. Pass `--resolution` to optimize for a different renderer.
-Supports GeoParquet 1.x with WKB point, line, or polygon geometries, including Multi variants.
+Supports GeoParquet 1.x and 2.0 with WKB point, line, or polygon geometries, including Multi variants.
 
 ## Rendering overviews
 
@@ -198,6 +198,9 @@ gives each level roughly the detail of the next finer one.
 The output file:
 
 - preserves every original column and value, including null/empty geometries and duplicate rows;
+- keeps the input's GeoParquet version and geometry column type: plain WKB `BYTE_ARRAY` stays
+  plain, and a native Parquet `GEOMETRY`/`GEOGRAPHY` column (GeoParquet 2.0) stays native, with
+  geospatial statistics for each row group of a `GEOMETRY` column;
 - trusts and preserves an existing `covering.bbox`, regardless of column name;
 - if no covering exists, appends one with a collision-free name (`bbox`, `bbox_`, ...);
 - emits one or more row groups per level, written in coarse-to-fine order;
@@ -391,6 +394,7 @@ without `geo.lod` may be valid GeoParquet, but fails this check.
 
 - `geo` metadata has `version`, `primary_column`, and `columns`, each column
   declaring `encoding` and `geometry_types`, and the primary column is present;
+- in GeoParquet 2.x, every geometry column is a Parquet `GEOMETRY` or `GEOGRAPHY` column;
 - covering paths, when declared, refer to actual columns (missing statistics produce warnings);
 - `geo.lod` metadata is present with a non-empty `levels` array;
 - `row_group_end` values are non-decreasing and end at `num_row_groups - 1`;
