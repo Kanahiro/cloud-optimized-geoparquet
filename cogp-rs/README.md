@@ -132,6 +132,13 @@ Other options:
   default when transfer size and selective reads matter more than write time.
 - `--simplification-tolerance-factor` (default `0.25`) — overview simplification
   tolerance and quantization grid, in multiples of each level's resolution.
+- `--overview-sharing-threshold` (default `0.1`) — adjacent levels share one
+  overview while reading it at each of them costs at most this fraction more
+  vertices than an overview of their own. Where finer levels add little
+  detail, as with buildings, this removes near-duplicate overviews. The cost
+  is estimated from a sample of the input. Sharing changes only the detail a
+  level reads, never which features it draws. Set to `0` to write one overview
+  per level.
 - `--min-part-size-factor` (default `1`) — minimum overview part size, in
   multiples of each level's resolution. Polygon parts and holes whose area is
   below this length squared, and line parts shorter than it, are omitted from

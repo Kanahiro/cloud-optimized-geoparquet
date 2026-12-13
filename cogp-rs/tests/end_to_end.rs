@@ -181,6 +181,7 @@ fn convert_args(input: &std::path::Path, output: &std::path::Path) -> ConvertArg
         webmerc_maxzoom: 5,
         row_group_size: 8,
         zstd_level: 9,
+        overview_sharing_threshold: 0.0,
         page_row_count: 2,
         page_size_limit: 256 * 1024,
         point_thinning_factor: 4.0,
@@ -1361,7 +1362,9 @@ fn cli_defaults_write_page_indexes() {
     let reader = Reader::open(&output).unwrap();
     assert_eq!(reader.parquet_metadata().file_metadata().num_rows(), 40);
     assert_eq!(reader.levels().len(), 18);
-    assert_eq!(reader.lod_meta().overviews.as_ref().unwrap().lods.len(), 18);
+    // By default, levels whose overviews hardly differ share one.
+    cogp::validate::run(&output).unwrap();
+    assert!(reader.lod_meta().overviews.as_ref().unwrap().lods.len() < 18);
     assert_eq!(reader.num_row_groups(), 1);
     assert!(reader.levels().iter().all(|level| level.row_group_end == 0));
     // z17 is one pixel of a 512-pixel tile, converted to CRS84 degrees.
@@ -1623,6 +1626,70 @@ fn convert_preserves_refinement_without_new_features() {
     };
     assert_eq!(coordinate_count("l1"), 2);
     assert_eq!(coordinate_count("l4"), 3);
+}
+
+#[test]
+fn levels_with_similar_overviews_share_a_lod() {
+    let tmp = TempDir::new("shared-overviews");
+    let input = tmp.path().join("input.parquet");
+    let output = tmp.path().join("output.parquet");
+    write_line_input(&input, &[vec![(0.4, 0.4), (50.4, 3.4), (100.4, 0.4)]]);
+    let mut args = convert_args(&input, &output);
+    args.line_visibility_factor = 1.0;
+    args.resolution = vec![256.0, 8.0, 4.0, 1.0, 0.5];
+    args.overview_sharing_threshold = 0.1;
+    cogp::convert::run(args).unwrap();
+    cogp::validate::run(&output).unwrap();
+    let reader = Reader::open(&output).unwrap();
+
+    // The line enters at level 1 with two vertices and gains its third at
+    // level 3. Level 0 draws nothing, so it cannot share the LoD of level 1.
+    let lods = &reader.lod_meta().overviews.as_ref().unwrap().lods;
+    assert_eq!(
+        lods.iter()
+            .map(|(name, lod)| (name.as_str(), lod.level_indices.clone()))
+            .collect::<Vec<_>>(),
+        [("l0", vec![0]), ("l2", vec![1, 2]), ("l4", vec![3, 4])]
+    );
+    assert_eq!(reader.lod_for_resolution(8.0), Some("l2"));
+    // The shared LoD has the grid of its finest level.
+    assert_eq!(
+        lods["l2"].properties["scale"],
+        serde_json::json!([4.0, 4.0])
+    );
+
+    let batch = reader
+        .sync_batch_reader(File::open(&output).unwrap(), &[0])
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let overviews = batch
+        .column_by_name("overviews")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap();
+    assert_eq!(overviews.num_columns(), 3);
+    let coordinate_count = |lod| {
+        overviews
+            .column_by_name(lod)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap()
+            .values()
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap()
+            .values()
+            .len()
+    };
+    assert_eq!(
+        ["l0", "l2", "l4"].map(coordinate_count),
+        [0, 2, 3],
+        "each LoD keeps the detail of its finest level"
+    );
 }
 
 #[test]

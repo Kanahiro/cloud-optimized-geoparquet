@@ -40,8 +40,8 @@ use crate::parallel_writer::ParallelWriter;
 use crate::wkb_bbox::{bounds_from_wkb, kind_from_wkb, Bbox, Bounds, GeomKind};
 
 use crate::wkb_simplify::{
-    first_viable_level, overview_scale, quantized_overview_with_fallback, OverviewParams,
-    QuantizedOverview,
+    first_viable_level, overview_scale, overview_vertex_counts, quantized_overview_with_fallback,
+    OverviewParams, QuantizedOverview,
 };
 
 #[derive(Args)]
@@ -91,6 +91,12 @@ pub struct ConvertArgs {
     /// part of the same feature remains. Set to 0 to keep every part.
     #[arg(long, default_value_t = 1.0)]
     pub min_part_size_factor: f64,
+    /// Adjacent levels share one overview while reading it at each of them
+    /// costs at most this fraction more vertices than an overview of their
+    /// own, estimated from a sample of the input. A shared overview has the
+    /// detail of its finest level. Set to 0 to write one overview per level.
+    #[arg(long, default_value_t = 0.1)]
+    pub overview_sharing_threshold: f64,
     /// Maximum top-level rows per data page. Page indexes and spatial page
     /// packing are always enabled; smaller pages permit finer spatial pruning.
     #[arg(long, default_value_t = 1024)]
@@ -385,6 +391,10 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         args.min_part_size_factor.is_finite() && args.min_part_size_factor >= 0.0,
         "--min-part-size-factor must be non-negative and finite"
     );
+    anyhow::ensure!(
+        args.overview_sharing_threshold.is_finite() && args.overview_sharing_threshold >= 0.0,
+        "--overview-sharing-threshold must be non-negative and finite"
+    );
     if args.page_row_count == 0 {
         bail!("--page-row-count must be >= 1");
     }
@@ -569,13 +579,27 @@ pub fn run(args: ConvertArgs) -> Result<()> {
     while input_schema.index_of(&overview_column).is_ok() {
         overview_column.push('_');
     }
+    let level_params: Vec<_> = resolutions
+        .iter()
+        .map(|resolution| overview_params(&args, *resolution))
+        .collect();
+    let mut overview_samples = Vec::new();
     if with_overviews {
         // A feature enters only once its derived representation survives. This
         // changes ordering only: the primary geometry and every attribute stay intact.
-        let level_params: Vec<_> = resolutions
-            .iter()
-            .map(|resolution| overview_params(&args, *resolution))
-            .collect();
+        //
+        // Sharing overviews needs their sizes before any is written, so sample
+        // rows here, evenly within each visibility level: a coarse level with
+        // few rows is then sized as reliably as a fine one with many.
+        let mut strides = vec![0usize; resolutions.len()];
+        if args.overview_sharing_threshold > 0.0 {
+            for &level in &assignment {
+                strides[level as usize] += 1;
+            }
+            for stride in &mut strides {
+                *stride = stride.div_ceil(OVERVIEW_SAMPLE_ROWS_PER_LEVEL);
+            }
+        }
         let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(
             File::open(&args.input)?,
             arrow_meta.clone(),
@@ -590,14 +614,14 @@ pub fn run(args: ConvertArgs) -> Result<()> {
             let batch = wkb_columns.apply(batch?)?;
             let geometry = batch.column(0);
             let visible = &assignment[row..row + batch.num_rows()];
-            let minimum: Vec<usize> = (0..batch.num_rows())
+            let minimum: Vec<(usize, Option<OverviewSample>)> = (0..batch.num_rows())
                 .into_par_iter()
                 .map(|i| {
                     // Levels coarser than the visibility threshold cannot
                     // admit the feature, so their overviews are not built.
                     let start = visible[i] as usize;
                     if geometry.is_null(i) {
-                        return Ok(start);
+                        return Ok((start, None));
                     }
                     let bytes = if let Some(a) = geometry.as_any().downcast_ref::<BinaryArray>() {
                         a.value(i)
@@ -608,15 +632,29 @@ pub fn run(args: ConvertArgs) -> Result<()> {
                             .unwrap()
                             .value(i)
                     };
-                    first_viable_level(bytes, &level_params[start..])
-                        .map(|level| start + level)
-                        .with_context(|| {
+                    let viable = start
+                        + first_viable_level(bytes, &level_params[start..]).with_context(|| {
                             format!("checking overview viability for input row {}", row + i)
+                        })?;
+                    // Sizing a row costs as much as writing its overviews, so
+                    // large rows are sampled less often and weigh more.
+                    let stride = strides[start] * bytes.len().div_ceil(OVERVIEW_SAMPLE_ROW_BYTES);
+                    let sample = if stride > 0 && (row + i) % stride == 0 {
+                        Some(OverviewSample {
+                            row: row + i,
+                            weight: stride as u64,
+                            first_level: viable,
+                            vertices: overview_vertex_counts(bytes, &level_params[viable..])?,
                         })
+                    } else {
+                        None
+                    };
+                    Ok((viable, sample))
                 })
                 .collect::<Result<_>>()?;
-            for viable in minimum {
+            for (viable, sample) in minimum {
                 assignment[row] = viable as u16;
+                overview_samples.extend(sample);
                 row += 1;
             }
         }
@@ -662,6 +700,20 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         occupied
     };
     let mut per_level = remap_levels(&assignment, &selected)?;
+    // The finest level of each level's overview. `selected` keeps every
+    // resolution here, so `assignment` still indexes the output levels.
+    let overview_lod_levels = if with_overviews {
+        shared_overview_levels(
+            &overview_samples,
+            &overview_entry_levels,
+            &assignment,
+            resolutions.len(),
+            args.overview_sharing_threshold,
+        )
+    } else {
+        Vec::new()
+    };
+    drop(overview_samples);
     drop(assignment);
     let resolutions: Vec<_> = selected.iter().map(|i| resolutions[*i]).collect();
     for (i, rows) in per_level.iter().enumerate() {
@@ -683,30 +735,35 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         );
     }
 
-    let overview_plan: Vec<OverviewPlan> = if !with_overviews {
-        Vec::new()
-    } else {
-        resolutions
-            .iter()
-            .enumerate()
-            .map(|(level, resolution)| {
-                let params = overview_params(&args, *resolution);
-                let scale = overview_scale(params.tolerance)?;
-                let center = [bounds.xy.cx(), bounds.xy.cy()];
-                Ok(OverviewPlan {
-                    id: format!("l{level}"),
-                    polygon: matches!(family, Some(GeometryFamily::Polygon)),
-                    level,
-                    params,
-                    scale: [scale, scale],
-                    offset: [
-                        (center[0] / scale).round() * scale,
-                        (center[1] / scale).round() * scale,
-                    ],
-                })
+    let overview_plan: Vec<OverviewPlan> = overview_lod_levels
+        .chunk_by(|a, b| a == b)
+        .map(|group| {
+            // A shared LoD has the detail of its finest level.
+            let level = group[0];
+            let level_indices: Vec<usize> = (level + 1 - group.len()..=level).collect();
+            let params = level_params[level];
+            let scale = overview_scale(params.tolerance)?;
+            let center = [bounds.xy.cx(), bounds.xy.cy()];
+            if level_indices.len() > 1 {
+                eprintln!(
+                    "      levels {}..={level} share overview l{level}",
+                    level_indices[0]
+                );
+            }
+            Ok(OverviewPlan {
+                id: format!("l{level}"),
+                polygon: matches!(family, Some(GeometryFamily::Polygon)),
+                level,
+                level_indices,
+                params,
+                scale: [scale, scale],
+                offset: [
+                    (center[0] / scale).round() * scale,
+                    (center[1] / scale).round() * scale,
+                ],
             })
-            .collect::<Result<_>>()?
-    };
+        })
+        .collect::<Result<_>>()?;
 
     eprintln!("[4/4] Writing COGP file: {}", args.output.display());
     // Existing covering metadata is authoritative; column names have no semantics.
@@ -817,6 +874,7 @@ pub fn run(args: ConvertArgs) -> Result<()> {
     let producer_append_bbox = append_bbox;
     let producer_geom_col = geom_col_idx;
     let producer_overview_plan = overview_plan.clone();
+    let producer_level_params = level_params;
     let producer_overview_entry_levels = overview_entry_levels;
     let producer_per_level = per_level;
     let producer_gather_rows = write_plan.gather_rows;
@@ -860,6 +918,7 @@ pub fn run(args: ConvertArgs) -> Result<()> {
                 let spool_path = spool.path();
                 let chunk_records = &records[chunk_i];
                 let overview_plan = &producer_overview_plan;
+                let level_params = &producer_level_params;
                 let entry_levels = &producer_overview_entry_levels;
                 scope.spawn(move |_| {
                     let result = gather_chunk(
@@ -878,6 +937,7 @@ pub fn run(args: ConvertArgs) -> Result<()> {
                                 level_i
                             },
                             overview_plan,
+                            overview_level_params: level_params,
                             overview_entry_levels: entry_levels,
                         },
                     );
@@ -943,12 +1003,11 @@ pub fn run(args: ConvertArgs) -> Result<()> {
             encoding: GEOARROW_ENCODING.to_string(),
             lods: overview_plan
                 .iter()
-                .enumerate()
-                .map(|(index, overview)| {
+                .map(|overview| {
                     (
                         overview.id.clone(),
                         OverviewLod {
-                            level_indices: vec![index],
+                            level_indices: overview.level_indices.clone(),
                             properties: BTreeMap::from([
                                 (
                                     "geometry_type".into(),
@@ -1153,7 +1212,9 @@ fn wkb_extension_metadata(column: &serde_json::Value) -> String {
 struct OverviewPlan {
     id: String,
     polygon: bool,
+    /// The finest level using this LoD; its resolution sets the LoD's detail.
     level: usize,
+    level_indices: Vec<usize>,
     params: OverviewParams,
     scale: [f64; 2],
     offset: [f64; 2],
@@ -1671,6 +1732,7 @@ struct GatherLayout<'a> {
     geometry_col: usize,
     first_covered_level: usize,
     overview_plan: &'a [OverviewPlan],
+    overview_level_params: &'a [OverviewParams],
     overview_entry_levels: &'a [u16],
 }
 
@@ -1767,6 +1829,7 @@ fn gather_chunk(
                 raw_geometry.as_ref(),
                 layout.first_covered_level,
                 layout.overview_plan,
+                layout.overview_level_params,
                 &chunk[seg_start..seg_end],
                 layout.overview_entry_levels,
             )?));
@@ -1821,10 +1884,82 @@ fn remap_levels(assignment: &[u16], selected_candidates: &[usize]) -> Result<Vec
     Ok(per_level)
 }
 
+/// Rows sampled per visibility level to size overviews before writing them.
+const OVERVIEW_SAMPLE_ROWS_PER_LEVEL: usize = 1024;
+/// A sampled row larger than this many WKB bytes is sampled proportionally less
+/// often, which bounds the sampling work per level.
+// ponytail: fixed budget. On Overture division areas it costs 4 % of the
+// conversion and estimates the extra vertices to within 3 percentage points;
+// raise it if shared LoDs overshoot the threshold.
+const OVERVIEW_SAMPLE_ROW_BYTES: usize = 4096;
+
+/// The overview sizes of one input row, standing for `weight` rows.
+struct OverviewSample {
+    row: usize,
+    weight: u64,
+    /// The level of `vertices[0]`; the row has no overview at coarser levels.
+    first_level: usize,
+    vertices: Vec<u32>,
+}
+
+/// Choose the overview each level reads, as the finest level of its LoD.
+///
+/// A level joins the LoD of the finer levels while that LoD costs it at most
+/// `max_extra` more vertices than its own would. Working from the finest level
+/// down gives the fewest and coarsest LoDs: a level's cost depends only on the
+/// LoD's finest level, never on which other levels share it.
+///
+/// A shared LoD draws a row wherever its finest level does. Rows folded into
+/// the root sit in the prefix of levels coarser than the one they enter at, so
+/// such a level never shares the LoD of a level where rows enter: sharing only
+/// changes detail, never which features are drawn.
+fn shared_overview_levels(
+    samples: &[OverviewSample],
+    entry_levels: &[u16],
+    placed_levels: &[u16],
+    level_count: usize,
+    max_extra: f64,
+) -> Vec<usize> {
+    let root = placed_levels
+        .iter()
+        .min()
+        .map_or(0, |level| *level as usize);
+    let mut enters = vec![false; level_count];
+    for &level in entry_levels {
+        enters[level as usize] = true;
+    }
+    // vertices[level][lod]: what the prefix of `level` holds in the LoD of `lod`.
+    let mut vertices = vec![vec![0f64; level_count]; level_count];
+    for sample in samples {
+        let entry = entry_levels[sample.row] as usize;
+        // Every level up to the root reads the root's rows.
+        let placed = placed_levels[sample.row] as usize;
+        let first_prefix = if placed == root { 0 } else { placed };
+        for lod in entry..level_count {
+            let count = sample.weight as f64 * f64::from(sample.vertices[lod - sample.first_level]);
+            for prefix in &mut vertices[first_prefix..=lod] {
+                prefix[lod] += count;
+            }
+        }
+    }
+    let mut lod_levels = vec![0; level_count];
+    let mut lod = level_count - 1;
+    for level in (0..level_count).rev() {
+        let fits = vertices[level][lod] <= vertices[level][level] * (1.0 + max_extra);
+        let draws_early = level < lod && level < root && enters[level + 1];
+        if max_extra == 0.0 || !fits || draws_early {
+            lod = level;
+        }
+        lod_levels[level] = lod;
+    }
+    lod_levels
+}
+
 fn build_overviews_array(
     array: &dyn Array,
     first_covered_level: usize,
     plan: &[OverviewPlan],
+    level_params: &[OverviewParams],
     source_rows: &[u32],
     entry_levels: &[u16],
 ) -> Result<StructArray> {
@@ -1861,10 +1996,9 @@ fn build_overviews_array(
                 let Some(bytes) = bytes_at(index) else {
                     return Ok(Some(QuantizedOverview::empty(overview.polygon)));
                 };
-                let fallback = &plan
+                let fallback = level_params
                     .get(entry_level)
-                    .ok_or_else(|| anyhow!("internal: overview entry level out of range"))?
-                    .params;
+                    .ok_or_else(|| anyhow!("internal: overview entry level out of range"))?;
                 let value = quantized_overview_with_fallback(
                     bytes,
                     &overview.params,
@@ -2495,6 +2629,7 @@ mod tests {
             geometry_col: 0,
             first_covered_level: 0,
             overview_plan: &[],
+            overview_level_params: &[],
             overview_entry_levels: &[],
         };
         for (chunk, records, expected) in [
@@ -2555,6 +2690,45 @@ mod tests {
             Cli::try_parse_from(["cogp", "input", "output", "--geoparquet-version", "1.1"])
                 .unwrap();
         assert_eq!(legacy.args.geoparquet_version, GeoParquetVersion::V1_1);
+    }
+
+    #[test]
+    fn overview_levels_share_a_lod_within_the_threshold() {
+        let sample = |row, vertices: &[u32]| OverviewSample {
+            row,
+            weight: 1,
+            first_level: 0,
+            vertices: vertices.to_vec(),
+        };
+        // One row in the coarsest level. Its overview grows by 100 % into
+        // level 1 and by 5 % into level 2, so only the latter two share.
+        let grows = [sample(0, &[10, 20, 21])];
+        let levels = |max_extra| shared_overview_levels(&grows, &[0], &[0], 3, max_extra);
+        assert_eq!(levels(0.1), [0, 2, 2]);
+        assert_eq!(levels(0.04), [0, 1, 2]);
+        assert_eq!(levels(2.0), [2, 2, 2]);
+        // Zero keeps one overview per level, even where nothing changes.
+        let flat = [sample(0, &[10, 10, 10])];
+        assert_eq!(shared_overview_levels(&flat, &[0], &[0], 3, 0.1), [2, 2, 2]);
+        assert_eq!(shared_overview_levels(&flat, &[0], &[0], 3, 0.0), [0, 1, 2]);
+    }
+
+    #[test]
+    fn overview_sharing_never_draws_a_folded_row_early() {
+        // Both rows are folded into level 2. Row 1 adds 2 % of the vertices,
+        // well within the threshold, but only enters at level 2.
+        let samples = [(0, 100), (1, 2)].map(|(row, vertices)| OverviewSample {
+            row,
+            weight: 1,
+            first_level: 0,
+            vertices: vec![vertices; 3],
+        });
+        let levels = |entry: [u16; 2]| shared_overview_levels(&samples, &entry, &[2, 2], 3, 0.1);
+        assert_eq!(levels([1, 2]), [0, 1, 2]);
+        // Entering together, levels 1 and 2 draw the same rows and can share.
+        assert_eq!(levels([1, 1]), [0, 2, 2]);
+        // Leading levels that draw nothing share one empty LoD.
+        assert_eq!(levels([2, 2]), [1, 1, 2]);
     }
 
     #[test]
