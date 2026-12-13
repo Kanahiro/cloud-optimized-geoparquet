@@ -13,7 +13,7 @@ use arrow::array::{
     StructArray,
 };
 use arrow::datatypes::{DataType, Field, Fields, Schema};
-use cogp::convert::{ConvertArgs, PriorityColumnOrder};
+use cogp::convert::{ConvertArgs, GeoParquetVersion, PriorityColumnOrder};
 use cogp::meta::{BboxCovering, Covering, GeoColumn, GeoMeta, GEO_METADATA_KEY};
 use cogp::reader::Reader;
 use parquet::arrow::ArrowWriter;
@@ -188,6 +188,7 @@ fn convert_args(input: &std::path::Path, output: &std::path::Path) -> ConvertArg
         polygon_visibility_factor: 4.0,
         priority_column: None,
         priority_column_order: PriorityColumnOrder::Desc,
+        geoparquet_version: GeoParquetVersion::V2_0,
     }
 }
 
@@ -422,67 +423,61 @@ fn geometry_column(
 }
 
 #[test]
-fn geoparquet_2_input_keeps_native_geometry_type_and_statistics() {
-    let tmp = TempDir::new("geoparquet-2");
+fn geoparquet_version_selects_the_geometry_type_whatever_the_input() {
+    let tmp = TempDir::new("geoparquet-version");
     let input = tmp.path().join("input.parquet");
-    let output = tmp.path().join("native-geometry.parquet");
-    write_versioned_input(&input, "2.0.0");
-    let (input_type, _) = geometry_column(&input);
-    assert!(matches!(
-        input_type,
-        Some(parquet::basic::LogicalType::Geometry { .. })
-    ));
+    let output = tmp.path().join("output.parquet");
+    // The embedded Arrow schema of an input need not agree with its Parquet type.
+    for (input_version, arrow_schema_version) in [
+        ("1.1.0", "1.1.0"),
+        ("1.1.0", "2.0.0"),
+        ("2.0.0", "2.0.0"),
+        ("2.0.0", "1.1.0"),
+    ] {
+        write_input_with_arrow_schema(&input, input_version, arrow_schema_version);
+        for (version, expected) in [
+            (GeoParquetVersion::V2_0, "2.0.0"),
+            (GeoParquetVersion::V1_1, "1.1.0"),
+        ] {
+            let mut args = convert_args(&input, &output);
+            args.geoparquet_version = version;
+            cogp::convert::run(args).unwrap();
+            cogp::validate::run(&output).unwrap();
 
-    cogp::convert::run(convert_args(&input, &output)).unwrap();
-    cogp::validate::run(&output).unwrap();
+            let (logical_type, statistics) = geometry_column(&output);
+            if version == GeoParquetVersion::V2_0 {
+                // An omitted Parquet CRS is OGC:CRS84, as is an omitted GeoParquet one.
+                assert_eq!(
+                    logical_type,
+                    Some(parquet::basic::LogicalType::geometry(None))
+                );
+                // Native statistics bound each row group even though the bbox covering,
+                // not the geometry column, carries the page-level statistics.
+                for group in &statistics {
+                    let bbox = group.as_ref().unwrap().bounding_box().unwrap();
+                    assert!(bbox.get_xmin() < bbox.get_xmax() && bbox.get_ymin() < bbox.get_ymax());
+                }
+            } else {
+                assert_eq!(logical_type, None);
+                assert!(statistics.iter().all(Option::is_none));
+            }
 
-    let (output_type, statistics) = geometry_column(&output);
-    assert_eq!(output_type, input_type);
-    // Native statistics bound each row group even though the bbox covering,
-    // not the geometry column, carries the page-level statistics.
-    for group in &statistics {
-        let bbox = group.as_ref().unwrap().bounding_box().unwrap();
-        assert!(bbox.get_xmin() <= bbox.get_xmax() && bbox.get_ymin() <= bbox.get_ymax());
-    }
-    let reader = Reader::open(&output).unwrap();
-    assert_eq!(reader.geo_meta().version, "2.0.0");
-    assert!(reader.has_overviews());
-    let groups: Vec<usize> = (0..reader.num_row_groups()).collect();
-    let rows: usize = reader
-        .sync_batch_reader(File::open(&output).unwrap(), &groups)
-        .unwrap()
-        .map(|batch| {
-            let batch = batch.unwrap();
-            let geometry = batch.column_by_name("geometry").unwrap();
-            assert!(geometry.as_any().is::<BinaryArray>());
-            batch.num_rows()
-        })
-        .sum();
-    assert_eq!(rows, 40);
-
-    // The Parquet type decides, whatever the embedded Arrow schema claims:
-    // GeoParquet 1.x output stays an unannotated BYTE_ARRAY without statistics.
-    for (version, arrow_schema_version) in
-        [("1.1.0", "1.1.0"), ("1.1.0", "2.0.0"), ("2.0.0", "1.1.0")]
-    {
-        let converted = tmp.path().join("converted.parquet");
-        write_input_with_arrow_schema(&input, version, arrow_schema_version);
-        cogp::convert::run(convert_args(&input, &converted)).unwrap();
-        cogp::validate::run(&converted).unwrap();
-        let expected = if version == "2.0.0" {
-            (output_type.clone(), statistics.clone())
-        } else {
-            (None, vec![None; statistics.len()])
-        };
-        assert_eq!(geometry_column(&converted), expected, "{version}");
-    }
-
-    if let Some(directory) = std::env::var_os("COGP_TEST_FIXTURE_DIR") {
-        std::fs::copy(
-            &output,
-            PathBuf::from(directory).join("native-geometry.parquet"),
-        )
-        .unwrap();
+            let reader = Reader::open(&output).unwrap();
+            assert_eq!(reader.geo_meta().version, expected, "from {input_version}");
+            assert!(reader.has_overviews());
+            let groups: Vec<usize> = (0..reader.num_row_groups()).collect();
+            let rows: usize = reader
+                .sync_batch_reader(File::open(&output).unwrap(), &groups)
+                .unwrap()
+                .map(|batch| {
+                    let batch = batch.unwrap();
+                    let geometry = batch.column_by_name("geometry").unwrap();
+                    assert!(geometry.as_any().is::<BinaryArray>());
+                    batch.num_rows()
+                })
+                .sum();
+            assert_eq!(rows, 40);
+        }
     }
 }
 
@@ -924,6 +919,13 @@ fn preserves_null_empty_duplicate_rows_and_crs_metadata() {
     assert_eq!(
         result["columns"]["geometry"]["crs"],
         serde_json::Value::Null
+    );
+    // A null GeoParquet CRS is unknown, which the Parquet type spells `srid:0`.
+    assert_eq!(
+        geometry_column(&output).0,
+        Some(parquet::basic::LogicalType::geometry(Some(
+            "srid:0".to_string()
+        )))
     );
     assert_eq!(result["columns"]["geometry"]["future"], "preserve");
     assert!(result["lod"].get("version").is_none());

@@ -9,7 +9,9 @@ use the `quantized_geoarrow` encoding.
 the Rust integration test `shared_lod_contract_fixtures`. They contain two
 LineStrings with IDs 0 and 1. ID 0 enters at resolution 8; ID 1 enters at
 resolution 1. Coordinates are deliberately chosen so quantization changes the
-overview bounds. The producer writes MultiLineString overviews.
+overview bounds. The producer writes MultiLineString overviews. These four are
+GeoParquet 2.0, the producer's default, with a native Parquet `GEOMETRY` column;
+the other fixtures are GeoParquet 1.1 with a plain WKB `BYTE_ARRAY` column.
 
 - `refinement.parquet`: producer output with bbox PageIndexes. The final two
   levels share a row-group boundary and use different LoDs. Overview integers
@@ -26,10 +28,6 @@ overview bounds. The producer writes MultiLineString overviews.
 `base-covering.parquet` and `base-no-covering.parquet` have no overviews. They
 exercise ordinary attributes named `overviews`, independent bbox roots, and
 missing statistics/covering.
-
-`native-geometry.parquet` is GeoParquet 2.0 producer output: 40 polygons in a
-native Parquet `GEOMETRY` column with geospatial statistics, next to the bbox
-covering and overviews.
 
 `attribute-encodings.parquet` covers dictionary-free `PLAIN` attribute encoding
 and `DELTA_BINARY_PACKED` overview integers with ZSTD compression, including

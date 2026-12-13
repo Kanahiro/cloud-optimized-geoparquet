@@ -194,13 +194,16 @@ gives each level roughly the detail of the next finer one.
 - `--priority-column-order` (default `desc`) — direction for `--priority-column`: `desc` keeps
   the largest value, `asc` keeps the smallest. Ignored when `--priority-column` is
   unset.
+- `--geoparquet-version` (default `2.0`) — GeoParquet version of the output, whatever the
+  input's version. `2.0` writes geometry as native Parquet `GEOMETRY`/`GEOGRAPHY` columns,
+  with geospatial statistics for each row group of a `GEOMETRY` column. `1.1` writes plain
+  WKB `BYTE_ARRAY` columns, for readers without native geometry support.
 
 The output file:
 
 - preserves every original column and value, including null/empty geometries and duplicate rows;
-- keeps the input's GeoParquet version and geometry column type: plain WKB `BYTE_ARRAY` stays
-  plain, and a native Parquet `GEOMETRY`/`GEOGRAPHY` column (GeoParquet 2.0) stays native, with
-  geospatial statistics for each row group of a `GEOMETRY` column;
+- declares the GeoParquet version chosen with `--geoparquet-version` and stores geometry
+  columns in that version's Parquet type;
 - trusts and preserves an existing `covering.bbox`, regardless of column name;
 - if no covering exists, appends one with a collision-free name (`bbox`, `bbox_`, ...);
 - emits one or more row groups per level, written in coarse-to-fine order;

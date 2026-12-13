@@ -31,8 +31,7 @@ use tempfile::NamedTempFile;
 
 use crate::meta::{
     geometry_family, BboxCovering, Covering, GeoColumn, GeoMeta, GeometryFamily, Level, LodMeta,
-    OverviewLod, OverviewsMeta, GEOARROW_ENCODING, GEOPARQUET_VERSION, GEO_METADATA_KEY,
-    OVERVIEWS_COLUMN,
+    OverviewLod, OverviewsMeta, GEOARROW_ENCODING, GEO_METADATA_KEY, OVERVIEWS_COLUMN,
 };
 use crate::parallel_writer::ParallelWriter;
 use crate::wkb_bbox::{bbox_from_wkb, kind_from_wkb, Bbox, GeomKind};
@@ -126,6 +125,30 @@ pub struct ConvertArgs {
     /// largest value, `asc` keeps the smallest. Ignored when --priority-column is unset.
     #[arg(long, default_value = "desc")]
     pub priority_column_order: PriorityColumnOrder,
+    /// GeoParquet version of the output, whatever the input's version. `2.0` writes
+    /// native Parquet GEOMETRY/GEOGRAPHY columns with geospatial statistics; `1.1`
+    /// writes plain WKB BYTE_ARRAY columns for readers without native geometry support.
+    #[arg(long, default_value = "2.0")]
+    pub geoparquet_version: GeoParquetVersion,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum GeoParquetVersion {
+    /// Native Parquet GEOMETRY/GEOGRAPHY columns.
+    #[value(name = "2.0")]
+    V2_0,
+    /// Plain WKB BYTE_ARRAY columns.
+    #[value(name = "1.1")]
+    V1_1,
+}
+
+impl GeoParquetVersion {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::V2_0 => "2.0.0",
+            Self::V1_1 => "1.1.0",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -351,11 +374,9 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         File::open(&args.input).with_context(|| format!("opening {}", args.input.display()))?;
     // Footer parsed once; both streaming passes below reuse it via
     // `new_with_metadata`, and each pass opens its own file handle.
-    let arrow_meta =
-        with_parquet_geometry_types(ArrowReaderMetadata::load(&file, Default::default())?)?;
+    let arrow_meta = ArrowReaderMetadata::load(&file, Default::default())?;
     drop(file);
 
-    let input_schema = arrow_meta.schema().clone();
     let input_kv = arrow_meta
         .metadata()
         .file_metadata()
@@ -369,6 +390,12 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         .map(|v| serde_json::from_str(v))
         .transpose()
         .context("invalid geo metadata")?;
+    let arrow_meta = with_geometry_types(
+        arrow_meta,
+        args.geoparquet_version,
+        input_geo_json.as_ref().unwrap_or(&serde_json::Value::Null),
+    )?;
+    let input_schema = arrow_meta.schema().clone();
     let input_geo: Option<GeoMeta> = input_geo_json
         .clone()
         .map(serde_json::from_value)
@@ -393,6 +420,7 @@ pub fn run(args: ConvertArgs) -> Result<()> {
             .clone()
             .ok_or_else(|| anyhow!("empty input requires geo metadata"))?;
         geo.as_object_mut().unwrap().remove("lod");
+        geo["version"] = serde_json::json!(args.geoparquet_version.as_str());
         let props = WriterProperties::builder()
             .set_dictionary_enabled(false)
             .set_key_value_metadata(Some(vec![KeyValue {
@@ -896,7 +924,7 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         });
     let mut geo_meta = GeoMeta {
         lod: None,
-        version: GEOPARQUET_VERSION.to_string(),
+        version: args.geoparquet_version.as_str().to_string(),
         primary_column: geom_col_name.clone(),
         columns,
     };
@@ -936,6 +964,7 @@ pub fn run(args: ConvertArgs) -> Result<()> {
     let mut output_geo = serde_json::to_value(&geo_meta)?;
     // Retain CRS null (unknown), edge semantics, and other GeoParquet fields.
     if let Some(mut original) = input_geo_json {
+        original["version"] = output_geo["version"].clone();
         original["primary_column"] = serde_json::json!(geom_col_name);
         original["lod"] = output_geo["lod"].clone();
         if original["columns"].get(&geom_col_name).is_some() {
@@ -985,38 +1014,90 @@ fn is_native_geometry(field: &Field) -> bool {
     field.extension_type_name() == Some("geoarrow.wkb")
 }
 
-/// Keep each column's Parquet type: native `GEOMETRY`/`GEOGRAPHY` (GeoParquet 2.0)
-/// stays native, plain WKB `BYTE_ARRAY` (GeoParquet 1.x) stays plain. arrow-rs
-/// writes the native type for `geoarrow.wkb` fields, but reads that annotation
-/// from an embedded Arrow schema when there is one, which need not match the
-/// Parquet type. Take it from the Parquet type instead.
-fn with_parquet_geometry_types(meta: ArrowReaderMetadata) -> Result<ArrowReaderMetadata> {
+/// Give geometry columns the Parquet type of the output GeoParquet version:
+/// native `GEOMETRY`/`GEOGRAPHY` for 2.0, plain WKB `BYTE_ARRAY` for 1.1.
+/// arrow-rs writes the native type for `geoarrow.wkb` fields. It reads that
+/// annotation from an embedded Arrow schema when there is one, which need not
+/// match the Parquet type, so an already native column takes it from the
+/// Parquet type and any other from its `geo` column metadata.
+fn with_geometry_types(
+    meta: ArrowReaderMetadata,
+    version: GeoParquetVersion,
+    geo: &serde_json::Value,
+) -> Result<ArrowReaderMetadata> {
+    const NAME: &str = "ARROW:extension:name";
+    const METADATA: &str = "ARROW:extension:metadata";
     let parquet_schema =
         parquet_to_arrow_schema(meta.metadata().file_metadata().schema_descr(), None)?;
-    let fields: Vec<Field> = meta
+    let fields = meta
         .schema()
         .fields()
         .iter()
         .zip(parquet_schema.fields())
         .map(|(field, parquet_field)| {
-            let native = is_native_geometry(parquet_field);
-            let mut metadata = field.metadata().clone();
-            if native || is_native_geometry(field) {
-                for key in ["ARROW:extension:name", "ARROW:extension:metadata"] {
-                    match parquet_field.metadata().get(key).filter(|_| native) {
-                        Some(value) => metadata.insert(key.to_string(), value.clone()),
-                        None => metadata.remove(key),
-                    };
+            let name = field.name();
+            let column = &geo["columns"][name];
+            let extension = match version {
+                GeoParquetVersion::V1_1 => {
+                    anyhow::ensure!(
+                        matches!(
+                            column["edges"].as_str(),
+                            None | Some("planar" | "spherical")
+                        ),
+                        "column `{name}`: GeoParquet 1.1 cannot express edges {}",
+                        column["edges"]
+                    );
+                    None
                 }
+                GeoParquetVersion::V2_0 if is_native_geometry(parquet_field) => {
+                    parquet_field.metadata().get(METADATA).cloned()
+                }
+                GeoParquetVersion::V2_0 if column.is_object() => {
+                    anyhow::ensure!(
+                        column["encoding"] == "WKB"
+                            && matches!(
+                                field.data_type(),
+                                DataType::Binary | DataType::LargeBinary
+                            ),
+                        "geometry column `{name}` is not WKB, the only GeoParquet 2.0 encoding; \
+                         use --geoparquet-version 1.1"
+                    );
+                    Some(wkb_extension_metadata(column))
+                }
+                GeoParquetVersion::V2_0 => None,
+            };
+            let mut metadata = field.metadata().clone();
+            if is_native_geometry(field) {
+                metadata.remove(NAME);
+                metadata.remove(METADATA);
             }
-            field.as_ref().clone().with_metadata(metadata)
+            if let Some(extension) = extension {
+                metadata.insert(NAME.to_string(), "geoarrow.wkb".to_string());
+                metadata.insert(METADATA.to_string(), extension);
+            }
+            Ok(field.as_ref().clone().with_metadata(metadata))
         })
-        .collect();
+        .collect::<Result<Vec<Field>>>()?;
     let schema = Schema::new_with_metadata(fields, meta.schema().metadata().clone());
     Ok(ArrowReaderMetadata::try_new(
         meta.metadata().clone(),
         ArrowReaderOptions::new().with_schema(Arc::new(schema)),
     )?)
+}
+
+/// `geoarrow.wkb` metadata for a GeoParquet column. A missing `crs` means
+/// OGC:CRS84 in GeoParquet but an unknown CRS in GeoArrow, and the reverse for null.
+fn wkb_extension_metadata(column: &serde_json::Value) -> String {
+    let mut metadata = serde_json::Map::new();
+    match column.get("crs") {
+        None => drop(metadata.insert("crs".into(), "OGC:CRS84".into())),
+        Some(serde_json::Value::Null) => {}
+        Some(crs) => drop(metadata.insert("crs".into(), crs.clone())),
+    }
+    if let Some(edges) = column.get("edges").filter(|edges| *edges != "planar") {
+        metadata.insert("edges".into(), edges.clone());
+    }
+    serde_json::Value::Object(metadata).to_string()
 }
 
 #[derive(Clone, Debug)]
@@ -2367,6 +2448,11 @@ mod tests {
         let custom =
             Cli::try_parse_from(["cogp", "input", "output", "--page-size-limit", "4096"]).unwrap();
         assert_eq!(custom.args.page_size_limit, 4096);
+        assert_eq!(custom.args.geoparquet_version, GeoParquetVersion::V2_0);
+        let legacy =
+            Cli::try_parse_from(["cogp", "input", "output", "--geoparquet-version", "1.1"])
+                .unwrap();
+        assert_eq!(legacy.args.geoparquet_version, GeoParquetVersion::V1_1);
     }
 
     #[test]
@@ -2445,6 +2531,23 @@ mod tests {
             ymin,
             xmax,
             ymax,
+        }
+    }
+
+    #[test]
+    fn wkb_extension_metadata_translates_crs_defaults_and_edges() {
+        use serde_json::json;
+        for (column, expected) in [
+            (json!({}), json!({"crs": "OGC:CRS84"})),
+            (json!({"crs": null, "edges": "planar"}), json!({})),
+            (
+                json!({"crs": {"id": {"authority": "EPSG", "code": 3857}}, "edges": "spherical"}),
+                json!({"crs": {"id": {"authority": "EPSG", "code": 3857}}, "edges": "spherical"}),
+            ),
+        ] {
+            let metadata: serde_json::Value =
+                serde_json::from_str(&wkb_extension_metadata(&column)).unwrap();
+            assert_eq!(metadata, expected);
         }
     }
 

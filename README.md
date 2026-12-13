@@ -85,6 +85,9 @@ cogp convert my-data.parquet my-data.cogp.parquet
 cogp validate my-data.cogp.parquet
 ```
 
+The output is GeoParquet 2.0. Add `--geoparquet-version 1.1` for readers that
+do not support native Parquet geometry columns.
+
 The defaults target a Web Mercator z0–z17 pyramid of 512-pixel tiles, as in
 MapLibre GL JS and deck.gl. See the
 [CLI reference](./cogp-rs/README.md#convert) for tuning levels, point
@@ -171,13 +174,13 @@ orders features as follows; these are implementation choices, not format
 requirements. See the [CLI reference](./cogp-rs/README.md#convert) for options
 and defaults.
 
-The writer keeps the input's GeoParquet version and geometry column type. A
-GeoParquet 1.x input stays a plain WKB `BYTE_ARRAY` column, the most widely
-supported form. A GeoParquet 2.0 input stays a native Parquet `GEOMETRY` or
-`GEOGRAPHY` column, and a `GEOMETRY` column gets native geospatial statistics
-for each Row Group. In both cases spatial pruning relies on the statistics of a
-bbox covering column, including its Page Index: Parquet has no page-level
-geospatial statistics.
+The writer outputs GeoParquet 2.0 by default, whatever the input's version:
+geometry is a native Parquet `GEOMETRY` or `GEOGRAPHY` column, and a `GEOMETRY`
+column gets native geospatial statistics for each Row Group. Pass
+`--geoparquet-version 1.1` for plain WKB `BYTE_ARRAY` columns, which readers
+without native geometry support can still read. In both versions spatial
+pruning relies on the statistics of a bbox covering column, including its Page
+Index: Parquet has no page-level geospatial statistics.
 
 1. **Assign each feature to the coarsest level where it is visible.** Each level
    has a rendering resolution. Lines and polygons enter once their bbox is large
