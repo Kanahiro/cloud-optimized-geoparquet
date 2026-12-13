@@ -482,6 +482,136 @@ fn geoparquet_version_selects_the_geometry_type_whatever_the_input() {
 }
 
 #[test]
+fn geoarrow_encodings_become_wkb_in_geoparquet_2() {
+    use arrow::buffer::{NullBuffer, OffsetBuffer};
+    let tmp = TempDir::new("geoarrow");
+    let input = tmp.path().join("input.parquet");
+    let output = tmp.path().join("output.parquet");
+
+    // GeoParquet 1.1 `polygon` and `point` encodings: nested lists of x/y structs.
+    let n = 12usize;
+    let corners = |i: usize| {
+        let (x, y) = ((i % 4) as f64, (i / 4) as f64);
+        [
+            (x, y),
+            (x + 0.5, y),
+            (x + 0.5, y + 0.5),
+            (x, y + 0.5),
+            (x, y),
+        ]
+    };
+    let xy = |points: Vec<(f64, f64)>| -> ArrayRef {
+        let (x, y): (Vec<f64>, Vec<f64>) = points.into_iter().unzip();
+        Arc::new(StructArray::from(vec![
+            (
+                Arc::new(Field::new("x", DataType::Float64, false)),
+                Arc::new(Float64Array::from(x)) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("y", DataType::Float64, false)),
+                Arc::new(Float64Array::from(y)) as ArrayRef,
+            ),
+        ]))
+    };
+    let list = |values: ArrayRef, lengths: Vec<usize>, nulls: Option<NullBuffer>| -> ArrayRef {
+        Arc::new(ListArray::new(
+            Arc::new(Field::new_list_field(values.data_type().clone(), false)),
+            OffsetBuffer::from_lengths(lengths),
+            values,
+            nulls,
+        ))
+    };
+    // Row 5 has no geometry.
+    let present: Vec<usize> = (0..n).filter(|i| *i != 5).collect();
+    let rings = list(
+        xy(present.iter().flat_map(|i| corners(*i)).collect()),
+        vec![5; present.len()],
+        None,
+    );
+    let polygons = list(
+        rings,
+        (0..n).map(|i| usize::from(i != 5)).collect(),
+        Some(NullBuffer::from_iter((0..n).map(|i| i != 5))),
+    );
+    let centroids = xy((0..n).map(|i| (i as f64 + 0.25, 0.25)).collect());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        // The annotation of the input encoding must not survive the conversion.
+        Field::new("geometry", polygons.data_type().clone(), true).with_metadata(
+            std::collections::HashMap::from([(
+                "ARROW:extension:name".to_string(),
+                "geoarrow.polygon".to_string(),
+            )]),
+        ),
+        Field::new("centroid", centroids.data_type().clone(), false),
+    ]));
+    let ids: ArrayRef = Arc::new(Int32Array::from_iter_values(0..n as i32));
+    let batch = RecordBatch::try_new(schema.clone(), vec![ids, polygons, centroids]).unwrap();
+    let mut writer = ArrowWriter::try_new(File::create(&input).unwrap(), schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.append_key_value_metadata(KeyValue {
+        key: GEO_METADATA_KEY.to_string(),
+        value: Some(
+            serde_json::json!({"version": "1.1.0", "primary_column": "geometry", "columns": {
+                "geometry": {"encoding": "polygon", "geometry_types": ["Polygon"]},
+                "centroid": {"encoding": "point", "geometry_types": ["Point"]},
+            }})
+            .to_string(),
+        ),
+    });
+    writer.close().unwrap();
+
+    cogp::convert::run(convert_args(&input, &output)).unwrap();
+    cogp::validate::run(&output).unwrap();
+
+    let reader = Reader::open(&output).unwrap();
+    let geo = serde_json::to_value(reader.geo_meta()).unwrap();
+    assert_eq!(geo["version"], "2.0.0");
+    let root = reader
+        .parquet_metadata()
+        .file_metadata()
+        .schema_descr()
+        .root_schema();
+    for name in ["geometry", "centroid"] {
+        assert_eq!(geo["columns"][name]["encoding"], "WKB");
+        let field = root.get_fields().iter().find(|field| field.name() == name);
+        assert_eq!(
+            field.unwrap().get_basic_info().logical_type_ref(),
+            Some(&parquet::basic::LogicalType::geometry(None))
+        );
+    }
+    let groups: Vec<usize> = (0..reader.num_row_groups()).collect();
+    let mut seen = 0;
+    for batch in reader
+        .sync_batch_reader(File::open(&output).unwrap(), &groups)
+        .unwrap()
+    {
+        let batch = batch.unwrap();
+        let column = |name: &str| batch.column_by_name(name).unwrap().clone();
+        let ids = column("id");
+        let ids = ids.as_any().downcast_ref::<Int32Array>().unwrap();
+        let geometry = column("geometry");
+        let geometry = geometry.as_any().downcast_ref::<BinaryArray>().unwrap();
+        let centroid = column("centroid");
+        let centroid = centroid.as_any().downcast_ref::<BinaryArray>().unwrap();
+        for row in 0..batch.num_rows() {
+            let id = ids.value(row) as usize;
+            if id == 5 {
+                assert!(geometry.is_null(row));
+            } else {
+                assert_eq!(geometry.value(row), wkb::polygon(&corners(id)));
+            }
+            let mut point = vec![1, 1, 0, 0, 0];
+            point.extend_from_slice(&(id as f64 + 0.25).to_le_bytes());
+            point.extend_from_slice(&0.25f64.to_le_bytes());
+            assert_eq!(centroid.value(row), point);
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, n);
+}
+
+#[test]
 fn root_minimum_preserves_rows_and_all_overviews() {
     let tmp = TempDir::new("root-minimum");
     let input = tmp.path().join("input.parquet");
@@ -1027,6 +1157,7 @@ fn empty_input_omits_extension() {
     )
     .unwrap();
     assert!(geo.get("lod").is_none());
+    assert_eq!(geo["version"], "2.0.0");
 }
 
 #[test]

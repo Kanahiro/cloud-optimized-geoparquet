@@ -1,4 +1,5 @@
 pub mod convert;
+mod geoarrow_wkb;
 pub mod meta;
 mod overview_topology;
 mod page_index;

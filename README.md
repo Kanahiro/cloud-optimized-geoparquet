@@ -69,7 +69,7 @@ from JavaScript.
 
 ### 1. Convert your data to COGP
 
-`cogp convert` takes GeoParquet 1.x or 2.0 with WKB geometries. Convert any
+`cogp convert` takes GeoParquet 1.x or 2.0. Convert any
 GDAL-readable source (Shapefile, GeoJSON, GeoPackage, ...) to GeoParquet with
 the `gdal` command (GDAL 3.11 or later), which writes a bbox covering by
 default. `toMvt` in the JavaScript reader assumes longitude/latitude, so use
@@ -176,7 +176,9 @@ and defaults.
 
 The writer outputs GeoParquet 2.0 by default, whatever the input's version:
 geometry is a native Parquet `GEOMETRY` or `GEOGRAPHY` column, and a `GEOMETRY`
-column gets native geospatial statistics for each Row Group. Pass
+column gets native geospatial statistics for each Row Group. Columns in a
+GeoParquet 1.1 GeoArrow encoding are converted to WKB, the only encoding 2.0
+allows. Pass
 `--geoparquet-version 1.1` for plain WKB `BYTE_ARRAY` columns, which readers
 without native geometry support can still read. In both versions spatial
 pruning relies on the statistics of a bbox covering column, including its Page

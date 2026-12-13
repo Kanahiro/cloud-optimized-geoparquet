@@ -4,7 +4,7 @@ use arrow::array::{
     LargeStringArray, ListArray, OffsetSizeTrait, RecordBatch, StringArray, StructArray,
 };
 use arrow::compute::{cast, concat, interleave, rank, SortOptions};
-use arrow::datatypes::{DataType, Field, Fields, Schema};
+use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema};
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
@@ -29,6 +29,7 @@ use std::sync::Arc;
 use std::thread;
 use tempfile::NamedTempFile;
 
+use crate::geoarrow_wkb;
 use crate::meta::{
     geometry_family, BboxCovering, Covering, GeoColumn, GeoMeta, GeometryFamily, Level, LodMeta,
     OverviewLod, OverviewsMeta, GEOARROW_ENCODING, GEO_METADATA_KEY, OVERVIEWS_COLUMN,
@@ -126,8 +127,9 @@ pub struct ConvertArgs {
     #[arg(long, default_value = "desc")]
     pub priority_column_order: PriorityColumnOrder,
     /// GeoParquet version of the output, whatever the input's version. `2.0` writes
-    /// native Parquet GEOMETRY/GEOGRAPHY columns with geospatial statistics; `1.1`
-    /// writes plain WKB BYTE_ARRAY columns for readers without native geometry support.
+    /// native Parquet GEOMETRY/GEOGRAPHY columns with geospatial statistics, converting
+    /// GeoArrow-encoded columns to WKB; `1.1` writes plain WKB BYTE_ARRAY columns for
+    /// readers without native geometry support.
     #[arg(long, default_value = "2.0")]
     pub geoparquet_version: GeoParquetVersion,
 }
@@ -390,12 +392,18 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         .map(|v| serde_json::from_str(v))
         .transpose()
         .context("invalid geo metadata")?;
-    let arrow_meta = with_geometry_types(
+    let (arrow_meta, input_schema, wkb_columns) = with_geometry_types(
         arrow_meta,
         args.geoparquet_version,
         input_geo_json.as_ref().unwrap_or(&serde_json::Value::Null),
     )?;
-    let input_schema = arrow_meta.schema().clone();
+    // Columns re-encoded as WKB declare it.
+    let input_geo_json = input_geo_json.map(|mut geo| {
+        for name in wkb_columns.0.keys() {
+            geo["columns"][name]["encoding"] = "WKB".into();
+        }
+        geo
+    });
     let input_geo: Option<GeoMeta> = input_geo_json
         .clone()
         .map(serde_json::from_value)
@@ -483,6 +491,7 @@ pub fn run(args: ConvertArgs) -> Result<()> {
     } = scan_input(
         &args.input,
         &arrow_meta,
+        &wkb_columns,
         geom_col_idx,
         covering.as_ref(),
         priority_column_idx,
@@ -551,7 +560,7 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         .build()?;
         let mut row = 0;
         for batch in reader {
-            let batch = batch?;
+            let batch = wkb_columns.apply(batch?)?;
             let geometry = batch.column(0);
             let visible = &assignment[row..row + batch.num_rows()];
             let minimum: Vec<usize> = (0..batch.num_rows())
@@ -766,6 +775,7 @@ pub fn run(args: ConvertArgs) -> Result<()> {
     let producer_schema = output_schema.clone();
     let producer_bboxes = Arc::new(bboxes);
     let producer_meta = arrow_meta.clone();
+    let producer_wkb_columns = wkb_columns;
     let producer_input = args.input.clone();
     let producer_output_dir = output_dir;
     let producer_keep = keep_col_indices;
@@ -792,6 +802,7 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         let (spool, records) = spool_input(
             &producer_input,
             &producer_meta,
+            &producer_wkb_columns,
             &producer_keep,
             &chunks,
             producer_gather_rows,
@@ -1014,75 +1025,122 @@ fn is_native_geometry(field: &Field) -> bool {
     field.extension_type_name() == Some("geoarrow.wkb")
 }
 
+/// GeoArrow-encoded columns to re-encode as WKB while reading: their WKB type
+/// code and output field, by name.
+#[derive(Default)]
+struct WkbColumns(HashMap<String, (u32, FieldRef)>);
+
+impl WkbColumns {
+    fn apply(&self, batch: RecordBatch) -> Result<RecordBatch> {
+        if self.0.is_empty() {
+            return Ok(batch);
+        }
+        let schema = batch.schema();
+        let mut fields = schema.fields().to_vec();
+        let mut columns = batch.columns().to_vec();
+        for (index, field) in schema.fields().iter().enumerate() {
+            if let Some((code, output)) = self.0.get(field.name()) {
+                columns[index] = Arc::new(geoarrow_wkb::to_wkb(&columns[index], *code)?);
+                fields[index] = output.clone();
+            }
+        }
+        Ok(RecordBatch::try_new(
+            Arc::new(Schema::new(fields)),
+            columns,
+        )?)
+    }
+}
+
 /// Give geometry columns the Parquet type of the output GeoParquet version:
 /// native `GEOMETRY`/`GEOGRAPHY` for 2.0, plain WKB `BYTE_ARRAY` for 1.1.
 /// arrow-rs writes the native type for `geoarrow.wkb` fields. It reads that
 /// annotation from an embedded Arrow schema when there is one, which need not
 /// match the Parquet type, so an already native column takes it from the
 /// Parquet type and any other from its `geo` column metadata.
+///
+/// GeoParquet 2.0 allows only WKB, so its GeoArrow-encoded columns are
+/// re-encoded. Returns the metadata to read with, the schema of the batches
+/// after [`WkbColumns::apply`], and those columns.
 fn with_geometry_types(
     meta: ArrowReaderMetadata,
     version: GeoParquetVersion,
     geo: &serde_json::Value,
-) -> Result<ArrowReaderMetadata> {
+) -> Result<(ArrowReaderMetadata, Arc<Schema>, WkbColumns)> {
     const NAME: &str = "ARROW:extension:name";
     const METADATA: &str = "ARROW:extension:metadata";
     let parquet_schema =
         parquet_to_arrow_schema(meta.metadata().file_metadata().schema_descr(), None)?;
-    let fields = meta
-        .schema()
-        .fields()
-        .iter()
-        .zip(parquet_schema.fields())
-        .map(|(field, parquet_field)| {
-            let name = field.name();
-            let column = &geo["columns"][name];
-            let extension = match version {
-                GeoParquetVersion::V1_1 => {
-                    anyhow::ensure!(
-                        matches!(
-                            column["edges"].as_str(),
-                            None | Some("planar" | "spherical")
-                        ),
-                        "column `{name}`: GeoParquet 1.1 cannot express edges {}",
-                        column["edges"]
-                    );
-                    None
-                }
-                GeoParquetVersion::V2_0 if is_native_geometry(parquet_field) => {
-                    parquet_field.metadata().get(METADATA).cloned()
-                }
-                GeoParquetVersion::V2_0 if column.is_object() => {
-                    anyhow::ensure!(
-                        column["encoding"] == "WKB"
-                            && matches!(
-                                field.data_type(),
-                                DataType::Binary | DataType::LargeBinary
-                            ),
-                        "geometry column `{name}` is not WKB, the only GeoParquet 2.0 encoding; \
-                         use --geoparquet-version 1.1"
-                    );
-                    Some(wkb_extension_metadata(column))
-                }
-                GeoParquetVersion::V2_0 => None,
-            };
-            let mut metadata = field.metadata().clone();
-            if is_native_geometry(field) {
-                metadata.remove(NAME);
-                metadata.remove(METADATA);
+    let mut read_fields = Vec::new();
+    let mut output_fields = Vec::new();
+    let mut wkb_columns = WkbColumns::default();
+    for (field, parquet_field) in meta.schema().fields().iter().zip(parquet_schema.fields()) {
+        let name = field.name();
+        let column = &geo["columns"][name];
+        let mut geoarrow = None;
+        let extension = match version {
+            GeoParquetVersion::V1_1 => {
+                anyhow::ensure!(
+                    matches!(
+                        column["edges"].as_str(),
+                        None | Some("planar" | "spherical")
+                    ),
+                    "column `{name}`: GeoParquet 1.1 cannot express edges {}",
+                    column["edges"]
+                );
+                None
             }
-            if let Some(extension) = extension {
-                metadata.insert(NAME.to_string(), "geoarrow.wkb".to_string());
-                metadata.insert(METADATA.to_string(), extension);
+            GeoParquetVersion::V2_0 if is_native_geometry(parquet_field) => {
+                parquet_field.metadata().get(METADATA).cloned()
             }
-            Ok(field.as_ref().clone().with_metadata(metadata))
-        })
-        .collect::<Result<Vec<Field>>>()?;
-    let schema = Schema::new_with_metadata(fields, meta.schema().metadata().clone());
-    Ok(ArrowReaderMetadata::try_new(
-        meta.metadata().clone(),
-        ArrowReaderOptions::new().with_schema(Arc::new(schema)),
-    )?)
+            GeoParquetVersion::V2_0 if column.is_object() => {
+                let encoding = column["encoding"].as_str().unwrap_or_default();
+                let binary = matches!(field.data_type(), DataType::Binary | DataType::LargeBinary);
+                if !(encoding == "WKB" && binary) {
+                    let code = geoarrow_wkb::wkb_type(encoding, field.data_type());
+                    geoarrow = Some(code.with_context(|| {
+                        format!("geometry column `{name}` is neither WKB nor a GeoArrow encoding")
+                    })?);
+                }
+                Some(wkb_extension_metadata(column))
+            }
+            GeoParquetVersion::V2_0 => None,
+        };
+        // The annotation of the input says nothing about the output.
+        let mut metadata = field.metadata().clone();
+        if is_native_geometry(field) || geoarrow.is_some() {
+            metadata.remove(NAME);
+            metadata.remove(METADATA);
+        }
+        let mut read_field = field.as_ref().clone().with_metadata(metadata.clone());
+        if let Some(extension) = extension {
+            metadata.insert(NAME.to_string(), "geoarrow.wkb".to_string());
+            metadata.insert(METADATA.to_string(), extension);
+        }
+        let output_field = match geoarrow {
+            Some(code) => {
+                let output = Field::new(name, DataType::Binary, field.is_nullable());
+                let output = Arc::new(output.with_metadata(metadata));
+                wkb_columns.0.insert(name.clone(), (code, output.clone()));
+                output
+            }
+            None => {
+                read_field.set_metadata(metadata);
+                Arc::new(read_field.clone())
+            }
+        };
+        read_fields.push(read_field);
+        output_fields.push(output_field);
+    }
+    let schema_metadata = meta.schema().metadata().clone();
+    let read_schema = Schema::new_with_metadata(read_fields, schema_metadata.clone());
+    Ok((
+        ArrowReaderMetadata::try_new(
+            meta.metadata().clone(),
+            ArrowReaderOptions::new().with_schema(Arc::new(read_schema)),
+        )?,
+        Arc::new(Schema::new_with_metadata(output_fields, schema_metadata)),
+        wkb_columns,
+    ))
 }
 
 /// `geoarrow.wkb` metadata for a GeoParquet column. A missing `crs` means
@@ -1315,6 +1373,7 @@ struct ScanResult {
 fn scan_input(
     input: &Path,
     meta: &ArrowReaderMetadata,
+    wkb_columns: &WkbColumns,
     geom_col_idx: usize,
     covering: Option<&CoveringPlan>,
     priority_column_idx: Option<usize>,
@@ -1352,7 +1411,7 @@ fn scan_input(
     let mut priority_column_parts: Vec<ArrayRef> = Vec::new();
     let mut row_base = 0usize;
     for batch in reader {
-        let batch = batch?;
+        let batch = wkb_columns.apply(batch?)?;
         let cover = match covering {
             Some(p) => Some(CoverCols::from_batch(&batch, p)?),
             None => None,
@@ -1393,7 +1452,8 @@ fn scan_geometry_batch(
         scan_wkb_rows(arr, cover, row_base)
     } else {
         bail!(
-            "geometry column has unsupported type `{:?}`; only WKB Binary/LargeBinary is supported",
+            "geometry column has unsupported type `{:?}`; only WKB Binary/LargeBinary is supported \
+             (--geoparquet-version 2.0 converts GeoArrow encodings to WKB)",
             geom.data_type()
         );
     }
@@ -1513,6 +1573,7 @@ struct SpoolRecord {
 fn spool_input(
     input: &Path,
     meta: &ArrowReaderMetadata,
+    wkb_columns: &WkbColumns,
     keep_cols: &[usize],
     chunks: &[(usize, &[u32])],
     batch_rows: usize,
@@ -1550,7 +1611,7 @@ fn spool_input(
     let mut row_base = 0usize;
     let mut offset = 0u64;
     for batch in reader {
-        let batch = batch?;
+        let batch = wkb_columns.apply(batch?)?;
         let mut groups: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
         for local_row in 0..batch.num_rows() {
             groups
@@ -2383,6 +2444,7 @@ mod tests {
         let (spool, records) = spool_input(
             input.path(),
             &meta,
+            &WkbColumns::default(),
             &[0],
             &chunks,
             2,

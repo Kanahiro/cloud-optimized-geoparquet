@@ -32,7 +32,8 @@ The output COGP file itself is projection-agnostic — it can be consumed by
 any renderer regardless of projection. The defaults simply pick Resolutions tuned
 for a Web Mercator z0..=z17 pyramid of 512-pixel tiles (18 levels), as in
 MapLibre GL JS and deck.gl, since that's the most common viewer target. Pass `--resolution` to optimize for a different renderer.
-Supports GeoParquet 1.x and 2.0 with WKB point, line, or polygon geometries, including Multi variants.
+Supports GeoParquet 1.x and 2.0 with point, line, or polygon geometries, including Multi variants,
+in WKB or, when writing GeoParquet 2.0, a GeoParquet 1.1 GeoArrow encoding.
 
 ## Rendering overviews
 
@@ -196,8 +197,11 @@ gives each level roughly the detail of the next finer one.
   unset.
 - `--geoparquet-version` (default `2.0`) — GeoParquet version of the output, whatever the
   input's version. `2.0` writes geometry as native Parquet `GEOMETRY`/`GEOGRAPHY` columns,
-  with geospatial statistics for each row group of a `GEOMETRY` column. `1.1` writes plain
-  WKB `BYTE_ARRAY` columns, for readers without native geometry support.
+  with geospatial statistics for each row group of a `GEOMETRY` column. Geometry columns in
+  a GeoParquet 1.1 GeoArrow encoding (`point`, `linestring`, `polygon` and their Multi
+  variants) are converted to WKB, the only encoding 2.0 allows. `1.1` writes plain WKB
+  `BYTE_ARRAY` columns, for readers without native geometry support; it leaves GeoArrow
+  columns as they are and requires a WKB primary geometry.
 
 The output file:
 
