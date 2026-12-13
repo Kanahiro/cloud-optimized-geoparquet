@@ -1,6 +1,6 @@
 {
   "name": "@cogp/maplibre",
-  "version": "2.1.4",
+  "version": "3.0.0",
   "description": "MapLibre GL JS vector tile adapter for Cloud Optimized GeoParquet.",
   "license": "MIT",
   "repository": {
