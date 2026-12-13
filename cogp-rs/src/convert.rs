@@ -31,11 +31,12 @@ use tempfile::NamedTempFile;
 
 use crate::geoarrow_wkb;
 use crate::meta::{
-    geometry_family, BboxCovering, Covering, GeoColumn, GeoMeta, GeometryFamily, Level, LodMeta,
-    OverviewLod, OverviewsMeta, GEOARROW_ENCODING, GEO_METADATA_KEY, OVERVIEWS_COLUMN,
+    ensure_planar_geometry, geometry_family, BboxCovering, Covering, GeoMeta, GeometryFamily,
+    Level, LodMeta, OverviewLod, OverviewsMeta, GEOARROW_ENCODING, GEO_METADATA_KEY,
+    OVERVIEWS_COLUMN,
 };
 use crate::parallel_writer::ParallelWriter;
-use crate::wkb_bbox::{bbox_from_wkb, kind_from_wkb, Bbox, GeomKind};
+use crate::wkb_bbox::{bounds_from_wkb, kind_from_wkb, Bbox, Bounds, GeomKind};
 
 use crate::wkb_simplify::{
     first_viable_level, overview_scale, quantized_overview_with_fallback, OverviewParams,
@@ -44,7 +45,7 @@ use crate::wkb_simplify::{
 
 #[derive(Args)]
 pub struct ConvertArgs {
-    /// Input GeoParquet 1.x or 2.0 file
+    /// Input GeoParquet 1.x or 2.0 file with planar geometry edges
     pub input: PathBuf,
     /// Output COGP file
     pub output: PathBuf,
@@ -127,7 +128,7 @@ pub struct ConvertArgs {
     #[arg(long, default_value = "desc")]
     pub priority_column_order: PriorityColumnOrder,
     /// GeoParquet version of the output, whatever the input's version. `2.0` writes
-    /// native Parquet GEOMETRY/GEOGRAPHY columns with geospatial statistics, converting
+    /// native Parquet GEOMETRY columns with geospatial statistics, converting
     /// GeoArrow-encoded columns to WKB; `1.1` writes plain WKB BYTE_ARRAY columns for
     /// readers without native geometry support.
     #[arg(long, default_value = "2.0")]
@@ -136,7 +137,7 @@ pub struct ConvertArgs {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum GeoParquetVersion {
-    /// Native Parquet GEOMETRY/GEOGRAPHY columns.
+    /// Native Parquet GEOMETRY columns.
     #[value(name = "2.0")]
     V2_0,
     /// Plain WKB BYTE_ARRAY columns.
@@ -392,6 +393,10 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         .map(|v| serde_json::from_str(v))
         .transpose()
         .context("invalid geo metadata")?;
+    ensure_planar_geometry(
+        arrow_meta.metadata().file_metadata().schema_descr(),
+        input_geo_json.as_ref().unwrap_or(&serde_json::Value::Null),
+    )?;
     let (arrow_meta, input_schema, wkb_columns) = with_geometry_types(
         arrow_meta,
         args.geoparquet_version,
@@ -431,10 +436,7 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         geo["version"] = serde_json::json!(args.geoparquet_version.as_str());
         let props = WriterProperties::builder()
             .set_dictionary_enabled(false)
-            .set_key_value_metadata(Some(vec![KeyValue {
-                key: GEO_METADATA_KEY.into(),
-                value: Some(serde_json::to_string(&geo)?),
-            }]))
+            .set_key_value_metadata(Some(output_metadata(input_kv, &geo)?))
             .build();
         ArrowWriter::try_new(
             File::create(&args.output)?,
@@ -484,8 +486,14 @@ pub fn run(args: ConvertArgs) -> Result<()> {
     // Pass 1: stream only the geometry (+ covering bbox / priority-column) columns.
     // Everything retained per row is O(1)-sized (bbox, kind, rank), so memory
     // stays bounded by the row count, not by the file's attribute payload.
+    let input_bbox = input_geo
+        .as_ref()
+        .and_then(|g| g.columns.get(&geom_col_name))
+        .and_then(|column| column.bbox.as_ref());
     let ScanResult {
         bboxes,
+        z_ranges,
+        bounds,
         kinds,
         priority_column,
     } = scan_input(
@@ -494,8 +502,10 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         &wkb_columns,
         geom_col_idx,
         covering.as_ref(),
+        input_bbox.is_none(),
         priority_column_idx,
     )?;
+    let file_bbox = input_bbox.cloned().or_else(|| bounds.geoparquet_bbox());
 
     let sort_ranks = match &priority_column {
         Some(col) => {
@@ -634,17 +644,6 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         );
     }
 
-    let dataset_bbox = bboxes
-        .par_iter()
-        .fold(Bbox::empty, |mut acc, b| {
-            acc.merge(b);
-            acc
-        })
-        .reduce(Bbox::empty, |mut a, b| {
-            a.merge(&b);
-            a
-        });
-
     let overview_plan: Vec<OverviewPlan> = if !with_overviews {
         Vec::new()
     } else {
@@ -654,10 +653,7 @@ pub fn run(args: ConvertArgs) -> Result<()> {
             .map(|(level, resolution)| {
                 let params = overview_params(&args, *resolution);
                 let scale = overview_scale(params.tolerance)?;
-                let center = [
-                    (dataset_bbox.xmin + dataset_bbox.xmax) * 0.5,
-                    (dataset_bbox.ymin + dataset_bbox.ymax) * 0.5,
-                ];
+                let center = [bounds.xy.cx(), bounds.xy.cy()];
                 Ok(OverviewPlan {
                     id: format!("l{level}"),
                     polygon: matches!(family, Some(GeometryFamily::Polygon)),
@@ -691,8 +687,8 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         }
         output_fields.push(Arc::new(Field::new(
             &name,
-            DataType::Struct(bbox_child_fields()),
-            false,
+            DataType::Struct(bbox_child_fields(!z_ranges.is_empty())),
+            input_schema.field(geom_col_idx).is_nullable(),
         )));
         (default_covering(&name), true)
     };
@@ -821,6 +817,7 @@ pub fn run(args: ConvertArgs) -> Result<()> {
                 let (task_tx, task_rx) = sync_channel(1);
                 let schema = &producer_schema;
                 let bboxes = &producer_bboxes;
+                let z_ranges = &z_ranges;
                 let spool_path = spool.path();
                 let chunk_records = &records[chunk_i];
                 let overview_plan = &producer_overview_plan;
@@ -834,6 +831,7 @@ pub fn run(args: ConvertArgs) -> Result<()> {
                         &GatherLayout {
                             output_schema: schema,
                             append_bbox: producer_append_bbox,
+                            z_ranges,
                             geometry_col: producer_geom_col,
                             first_covered_level: if level_i == first_occupied_level {
                                 0
@@ -898,47 +896,6 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         .join()
         .map_err(|e| anyhow!("batch producer panicked: {:?}", e))??;
 
-    let mut columns: BTreeMap<String, GeoColumn> = input_geo
-        .as_ref()
-        .map(|g| g.columns.clone())
-        .unwrap_or_default();
-    if let Some(g) = &input_geo {
-        if let Some(orig) = g.columns.get(&geom_col_name) {
-            let mut c = orig.clone();
-            c.covering = Some(output_covering.clone());
-            c.bbox = (!dataset_bbox.is_empty()).then(|| {
-                vec![
-                    dataset_bbox.xmin,
-                    dataset_bbox.ymin,
-                    dataset_bbox.xmax,
-                    dataset_bbox.ymax,
-                ]
-            });
-            columns.insert(geom_col_name.clone(), c);
-        }
-    }
-    columns
-        .entry(geom_col_name.clone())
-        .or_insert_with(|| GeoColumn {
-            encoding: "WKB".to_string(),
-            geometry_types: Vec::new(),
-            covering: Some(output_covering.clone()),
-            bbox: (!dataset_bbox.is_empty()).then(|| {
-                vec![
-                    dataset_bbox.xmin,
-                    dataset_bbox.ymin,
-                    dataset_bbox.xmax,
-                    dataset_bbox.ymax,
-                ]
-            }),
-            crs: None,
-        });
-    let mut geo_meta = GeoMeta {
-        lod: None,
-        version: args.geoparquet_version.as_str().to_string(),
-        primary_column: geom_col_name.clone(),
-        columns,
-    };
     let lod_meta = LodMeta {
         levels: levels_meta,
         overviews: (!overview_plan.is_empty()).then(|| OverviewsMeta {
@@ -971,40 +928,24 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         }),
     };
 
-    geo_meta.lod = Some(lod_meta.clone());
-    let mut output_geo = serde_json::to_value(&geo_meta)?;
-    // Retain CRS null (unknown), edge semantics, and other GeoParquet fields.
-    if let Some(mut original) = input_geo_json {
-        original["version"] = output_geo["version"].clone();
-        original["primary_column"] = serde_json::json!(geom_col_name);
-        original["lod"] = output_geo["lod"].clone();
-        if original["columns"].get(&geom_col_name).is_some() {
-            if append_bbox {
-                original["columns"][&geom_col_name]["covering"] =
-                    output_geo["columns"][&geom_col_name]["covering"].clone();
-            }
-            if let Some(bbox) = output_geo["columns"][&geom_col_name].get("bbox") {
-                original["columns"][&geom_col_name]["bbox"] = bbox.clone();
-            } else {
-                original["columns"][&geom_col_name]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("bbox");
-            }
-        } else {
-            original["columns"][&geom_col_name] = output_geo["columns"][&geom_col_name].clone();
-        }
-        output_geo = original;
+    // Keep GeoParquet metadata we do not interpret, including explicitly null CRS.
+    let mut output_geo = input_geo_json.context("input requires GeoParquet geo metadata")?;
+    output_geo["version"] = args.geoparquet_version.as_str().into();
+    output_geo["lod"] = serde_json::to_value(&lod_meta)?;
+    let column = &mut output_geo["columns"][&geom_col_name];
+    if column.is_null() {
+        *column = serde_json::json!({"encoding": "WKB", "geometry_types": []});
     }
-    writer.append_key_value_metadata(KeyValue {
-        key: GEO_METADATA_KEY.to_string(),
-        value: Some(serde_json::to_string(&output_geo)?),
-    });
-
-    for entry in input_kv {
-        if !matches!(entry.key.as_str(), "geo" | "ARROW:schema") {
-            writer.append_key_value_metadata(entry);
-        }
+    if append_bbox {
+        column["covering"] = serde_json::to_value(&output_covering)?;
+    }
+    if let Some(bbox) = file_bbox {
+        column["bbox"] = serde_json::to_value(bbox)?;
+    } else {
+        column.as_object_mut().unwrap().remove("bbox");
+    }
+    for entry in output_metadata(input_kv, &output_geo)? {
+        writer.append_key_value_metadata(entry);
     }
     writer.close()?;
 
@@ -1019,6 +960,17 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         lod_meta.levels.len()
     );
     Ok(())
+}
+
+fn output_metadata(mut input: Vec<KeyValue>, geo: &serde_json::Value) -> Result<Vec<KeyValue>> {
+    // The writer emits a fresh Arrow schema. Other keys can be referenced by
+    // the output logical types, even when the file has no rows.
+    input.retain(|entry| !matches!(entry.key.as_str(), GEO_METADATA_KEY | "ARROW:schema"));
+    input.push(KeyValue::new(
+        GEO_METADATA_KEY.into(),
+        serde_json::to_string(geo)?,
+    ));
+    Ok(input)
 }
 
 fn is_native_geometry(field: &Field) -> bool {
@@ -1052,7 +1004,7 @@ impl WkbColumns {
 }
 
 /// Give geometry columns the Parquet type of the output GeoParquet version:
-/// native `GEOMETRY`/`GEOGRAPHY` for 2.0, plain WKB `BYTE_ARRAY` for 1.1.
+/// native `GEOMETRY` for 2.0, plain WKB `BYTE_ARRAY` for 1.1.
 /// arrow-rs writes the native type for `geoarrow.wkb` fields. It reads that
 /// annotation from an embedded Arrow schema when there is one, which need not
 /// match the Parquet type, so an already native column takes it from the
@@ -1076,27 +1028,25 @@ fn with_geometry_types(
     for (field, parquet_field) in meta.schema().fields().iter().zip(parquet_schema.fields()) {
         let name = field.name();
         let column = &geo["columns"][name];
+        let native = is_native_geometry(parquet_field);
+        // Request offsets for WKB so every pass uses the same binary representation.
+        // Use 64-bit offsets because a view batch can refer to multiple buffers.
+        let data_type = if (native || column["encoding"] == "WKB")
+            && field.data_type() == &DataType::BinaryView
+        {
+            &DataType::LargeBinary
+        } else {
+            field.data_type()
+        };
         let mut geoarrow = None;
         let extension = match version {
-            GeoParquetVersion::V1_1 => {
-                anyhow::ensure!(
-                    matches!(
-                        column["edges"].as_str(),
-                        None | Some("planar" | "spherical")
-                    ),
-                    "column `{name}`: GeoParquet 1.1 cannot express edges {}",
-                    column["edges"]
-                );
-                None
-            }
-            GeoParquetVersion::V2_0 if is_native_geometry(parquet_field) => {
-                parquet_field.metadata().get(METADATA).cloned()
-            }
+            GeoParquetVersion::V1_1 => None,
+            GeoParquetVersion::V2_0 if native => parquet_field.metadata().get(METADATA).cloned(),
             GeoParquetVersion::V2_0 if column.is_object() => {
                 let encoding = column["encoding"].as_str().unwrap_or_default();
-                let binary = matches!(field.data_type(), DataType::Binary | DataType::LargeBinary);
+                let binary = matches!(data_type, DataType::Binary | DataType::LargeBinary);
                 if !(encoding == "WKB" && binary) {
-                    let code = geoarrow_wkb::wkb_type(encoding, field.data_type());
+                    let code = geoarrow_wkb::wkb_type(encoding, data_type);
                     geoarrow = Some(code.with_context(|| {
                         format!("geometry column `{name}` is neither WKB nor a GeoArrow encoding")
                     })?);
@@ -1111,7 +1061,11 @@ fn with_geometry_types(
             metadata.remove(NAME);
             metadata.remove(METADATA);
         }
-        let mut read_field = field.as_ref().clone().with_metadata(metadata.clone());
+        let mut read_field = field
+            .as_ref()
+            .clone()
+            .with_data_type(data_type.clone())
+            .with_metadata(metadata.clone());
         if let Some(extension) = extension {
             metadata.insert(NAME.to_string(), "geoarrow.wkb".to_string());
             metadata.insert(METADATA.to_string(), extension);
@@ -1151,9 +1105,6 @@ fn wkb_extension_metadata(column: &serde_json::Value) -> String {
         None => drop(metadata.insert("crs".into(), "OGC:CRS84".into())),
         Some(serde_json::Value::Null) => {}
         Some(crs) => drop(metadata.insert("crs".into(), crs.clone())),
-    }
-    if let Some(edges) = column.get("edges").filter(|edges| *edges != "planar") {
-        metadata.insert("edges".into(), edges.clone());
     }
     serde_json::Value::Object(metadata).to_string()
 }
@@ -1211,44 +1162,50 @@ fn default_covering(name: &str) -> Covering {
     }
 }
 
-fn bbox_child_fields() -> Fields {
-    Fields::from(vec![
-        Field::new("xmin", DataType::Float64, true),
-        Field::new("ymin", DataType::Float64, true),
-        Field::new("xmax", DataType::Float64, true),
-        Field::new("ymax", DataType::Float64, true),
-    ])
+fn bbox_child_fields(with_z: bool) -> Fields {
+    let names: &[_] = if with_z {
+        &["xmin", "ymin", "zmin", "xmax", "ymax", "zmax"]
+    } else {
+        &["xmin", "ymin", "xmax", "ymax"]
+    };
+    names
+        .iter()
+        .map(|&name| Field::new(name, DataType::Float64, true))
+        .collect()
 }
 
-fn build_bbox_struct(bboxes: &[Bbox]) -> Result<StructArray> {
-    let xmin: ArrayRef = Arc::new(Float64Array::from(
-        bboxes
-            .par_iter()
-            .map(|b| (!b.is_empty()).then_some(b.xmin))
-            .collect::<Vec<_>>(),
-    ));
-    let ymin: ArrayRef = Arc::new(Float64Array::from(
-        bboxes
-            .par_iter()
-            .map(|b| (!b.is_empty()).then_some(b.ymin))
-            .collect::<Vec<_>>(),
-    ));
-    let xmax: ArrayRef = Arc::new(Float64Array::from(
-        bboxes
-            .par_iter()
-            .map(|b| (!b.is_empty()).then_some(b.xmax))
-            .collect::<Vec<_>>(),
-    ));
-    let ymax: ArrayRef = Arc::new(Float64Array::from(
-        bboxes
-            .par_iter()
-            .map(|b| (!b.is_empty()).then_some(b.ymax))
-            .collect::<Vec<_>>(),
-    ));
+fn build_bbox_struct(
+    rows: &[u32],
+    bboxes: &[Bbox],
+    z_ranges: &[Option<[f64; 2]>],
+    nulls: Option<NullBuffer>,
+) -> Result<StructArray> {
+    let with_z = !z_ranges.is_empty();
+    let xy = |coordinate: fn(&Bbox) -> f64| -> ArrayRef {
+        Arc::new(Float64Array::from_iter(rows.iter().map(|&row| {
+            let bbox = &bboxes[row as usize];
+            (!bbox.is_empty()).then(|| coordinate(bbox))
+        })))
+    };
+    let z = |axis| -> ArrayRef {
+        Arc::new(Float64Array::from_iter(
+            rows.iter()
+                .map(|&row| z_ranges[row as usize].map(|z| z[axis])),
+        ))
+    };
+    let mut columns = vec![xy(|b| b.xmin), xy(|b| b.ymin)];
+    if with_z {
+        columns.push(z(0));
+    }
+    columns.extend([xy(|b| b.xmax), xy(|b| b.ymax)]);
+    if with_z {
+        columns.push(z(1));
+    }
+    // Empty WKB still has a valid parent struct. Only a null geometry lacks one.
     Ok(StructArray::try_new(
-        bbox_child_fields(),
-        vec![xmin, ymin, xmax, ymax],
-        None,
+        bbox_child_fields(with_z),
+        columns,
+        nulls,
     )?)
 }
 
@@ -1360,6 +1317,8 @@ impl<'a> CoverCols<'a> {
 
 struct ScanResult {
     bboxes: Vec<Bbox>,
+    z_ranges: Vec<Option<[f64; 2]>>,
+    bounds: Bounds,
     kinds: Vec<GeomKind>,
     /// The fully materialized `--priority-column` column, when one was requested —
     /// the only column the convert still holds in memory in its entirety.
@@ -1376,6 +1335,7 @@ fn scan_input(
     wkb_columns: &WkbColumns,
     geom_col_idx: usize,
     covering: Option<&CoveringPlan>,
+    calculate_file_bbox: bool,
     priority_column_idx: Option<usize>,
 ) -> Result<ScanResult> {
     let mut roots: Vec<usize> = vec![geom_col_idx];
@@ -1407,9 +1367,10 @@ fn scan_input(
 
     let n_rows = meta.metadata().file_metadata().num_rows() as usize;
     let mut bboxes: Vec<Bbox> = Vec::with_capacity(n_rows);
+    let mut z_ranges = Vec::new();
+    let mut bounds = Bounds::from_xy(Bbox::empty());
     let mut kinds: Vec<GeomKind> = Vec::with_capacity(n_rows);
     let mut priority_column_parts: Vec<ArrayRef> = Vec::new();
-    let mut row_base = 0usize;
     for batch in reader {
         let batch = wkb_columns.apply(batch?)?;
         let cover = match covering {
@@ -1419,16 +1380,22 @@ fn scan_input(
         let pairs = scan_geometry_batch(
             batch.column(proj_idx(geom_col_idx)).as_ref(),
             cover.as_ref(),
-            row_base,
+            calculate_file_bbox,
         )?;
-        for (bb, k) in pairs {
-            bboxes.push(bb);
+        for (row_bounds, k) in pairs {
+            // Most inputs are XY. Allocate per-row Z ranges only if they are
+            // needed by a generated covering and at least one geometry has Z.
+            if covering.is_none() && (row_bounds.z.is_some() || !z_ranges.is_empty()) {
+                z_ranges.resize(bboxes.len(), None);
+                z_ranges.push(row_bounds.z);
+            }
+            bounds.merge(&row_bounds);
+            bboxes.push(row_bounds.xy);
             kinds.push(k);
         }
         if let Some(i) = priority_column_idx {
             priority_column_parts.push(batch.column(proj_idx(i)).clone());
         }
-        row_base += batch.num_rows();
     }
     let priority_column = match priority_column_idx {
         Some(_) => Some(concat_priority_column(&priority_column_parts)?),
@@ -1436,6 +1403,8 @@ fn scan_input(
     };
     Ok(ScanResult {
         bboxes,
+        z_ranges,
+        bounds,
         kinds,
         priority_column,
     })
@@ -1444,12 +1413,12 @@ fn scan_input(
 fn scan_geometry_batch(
     geom: &dyn Array,
     cover: Option<&CoverCols>,
-    row_base: usize,
-) -> Result<Vec<(Bbox, GeomKind)>> {
+    calculate_file_bbox: bool,
+) -> Result<Vec<(Bounds, GeomKind)>> {
     if let Some(arr) = geom.as_any().downcast_ref::<BinaryArray>() {
-        scan_wkb_rows(arr, cover, row_base)
+        scan_wkb_rows(arr, cover, calculate_file_bbox)
     } else if let Some(arr) = geom.as_any().downcast_ref::<LargeBinaryArray>() {
-        scan_wkb_rows(arr, cover, row_base)
+        scan_wkb_rows(arr, cover, calculate_file_bbox)
     } else {
         bail!(
             "geometry column has unsupported type `{:?}`; only WKB Binary/LargeBinary is supported \
@@ -1462,19 +1431,25 @@ fn scan_geometry_batch(
 fn scan_wkb_rows<O: OffsetSizeTrait>(
     arr: &GenericBinaryArray<O>,
     cover: Option<&CoverCols>,
-    _row_base: usize,
-) -> Result<Vec<(Bbox, GeomKind)>> {
+    calculate_file_bbox: bool,
+) -> Result<Vec<(Bounds, GeomKind)>> {
     (0..arr.len())
         .into_par_iter()
         .map(|i| {
             if arr.is_null(i) {
-                return Ok((Bbox::empty(), GeomKind::Point));
+                return Ok((Bounds::from_xy(Bbox::empty()), GeomKind::Point));
             }
             let wkb = arr.value(i);
             if let Some(c) = cover {
-                return Ok((c.value(i).unwrap_or_else(Bbox::empty), kind_from_wkb(wkb)?));
+                let xy = c.value(i).unwrap_or_else(Bbox::empty);
+                if !calculate_file_bbox {
+                    return Ok((Bounds::from_xy(xy), kind_from_wkb(wkb)?));
+                }
+                let (mut bounds, kind) = bounds_from_wkb(wkb)?;
+                bounds.xy = xy;
+                return Ok((bounds, kind));
             }
-            bbox_from_wkb(wkb)
+            bounds_from_wkb(wkb)
         })
         .collect()
 }
@@ -1652,6 +1627,7 @@ fn spool_input(
 struct GatherLayout<'a> {
     output_schema: &'a Arc<Schema>,
     append_bbox: bool,
+    z_ranges: &'a [Option<[f64; 2]>],
     geometry_col: usize,
     first_covered_level: usize,
     overview_plan: &'a [OverviewPlan],
@@ -1738,11 +1714,12 @@ fn gather_chunk(
             cols.push(interleave(refs, &locs[seg_start..seg_end])?);
         }
         if layout.append_bbox {
-            let seg_bboxes: Vec<Bbox> = chunk[seg_start..seg_end]
-                .iter()
-                .map(|r| bboxes[*r as usize])
-                .collect();
-            cols.push(Arc::new(build_bbox_struct(&seg_bboxes)?));
+            cols.push(Arc::new(build_bbox_struct(
+                &chunk[seg_start..seg_end],
+                bboxes,
+                layout.z_ranges,
+                cols[layout.geometry_col].nulls().cloned(),
+            )?));
         }
         if !layout.overview_plan.is_empty() {
             let raw_geometry = cols[layout.geometry_col].clone();
@@ -2454,6 +2431,7 @@ mod tests {
         let layout = GatherLayout {
             output_schema: &schema,
             append_bbox: false,
+            z_ranges: &[],
             geometry_col: 0,
             first_covered_level: 0,
             overview_plan: &[],
@@ -2597,14 +2575,14 @@ mod tests {
     }
 
     #[test]
-    fn wkb_extension_metadata_translates_crs_defaults_and_edges() {
+    fn wkb_extension_metadata_translates_crs_defaults() {
         use serde_json::json;
         for (column, expected) in [
             (json!({}), json!({"crs": "OGC:CRS84"})),
             (json!({"crs": null, "edges": "planar"}), json!({})),
             (
-                json!({"crs": {"id": {"authority": "EPSG", "code": 3857}}, "edges": "spherical"}),
-                json!({"crs": {"id": {"authority": "EPSG", "code": 3857}}, "edges": "spherical"}),
+                json!({"crs": {"id": {"authority": "EPSG", "code": 3857}}}),
+                json!({"crs": {"id": {"authority": "EPSG", "code": 3857}}}),
             ),
         ] {
             let metadata: serde_json::Value =

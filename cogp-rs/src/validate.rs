@@ -12,7 +12,8 @@ use std::fs::File;
 use std::path::Path;
 
 use crate::meta::{
-    geometry_family, GeoMeta, GeometryFamily, LodMeta, OverviewsMeta, GEO_METADATA_KEY,
+    ensure_planar_geometry, geometry_family, GeoMeta, GeometryFamily, LodMeta, OverviewsMeta,
+    GEO_METADATA_KEY,
 };
 
 /// Outcome of validating one file.
@@ -69,6 +70,10 @@ pub fn check(path: &Path) -> Result<Report> {
             return Ok(report);
         }
     };
+    if let Err(error) = ensure_planar_geometry(file_meta.schema_descr(), &raw) {
+        errors.push(error.to_string());
+        return Ok(report);
+    }
     let geo: GeoMeta = match serde_json::from_value(raw.clone()) {
         Ok(geo) => geo,
         Err(e) => {
@@ -89,7 +94,7 @@ pub fn check(path: &Path) -> Result<Report> {
             errors.push(format!("`geo.columns.{name}.geometry_types` is required"));
         }
     }
-    // GeoParquet 2 moved geometry to the native Parquet types; 1.x allows either.
+    // GeoParquet 2 requires a native type. COGP supports the planar type.
     if geo.version.starts_with("2.") {
         let root = file_meta.schema_descr().root_schema();
         for name in geo.columns.keys() {
@@ -97,12 +102,12 @@ pub fn check(path: &Path) -> Result<Report> {
                 field.name() == name
                     && matches!(
                         field.get_basic_info().logical_type_ref(),
-                        Some(LogicalType::Geometry { .. } | LogicalType::Geography { .. })
+                        Some(LogicalType::Geometry(_))
                     )
             });
             if !native {
                 errors.push(format!(
-                    "GeoParquet {} column `{name}` must be a Parquet GEOMETRY or GEOGRAPHY column",
+                    "GeoParquet {} column `{name}` must be a Parquet GEOMETRY column",
                     geo.version
                 ));
             }

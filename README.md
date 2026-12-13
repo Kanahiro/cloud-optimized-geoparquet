@@ -175,8 +175,9 @@ requirements. See the [CLI reference](./cogp-rs/README.md#convert) for options
 and defaults.
 
 The writer outputs GeoParquet 2.0 by default, whatever the input's version:
-geometry is a native Parquet `GEOMETRY` or `GEOGRAPHY` column, and a `GEOMETRY`
-column gets native geospatial statistics for each Row Group. Columns in a
+geometry is a native Parquet `GEOMETRY` column with geospatial statistics for
+each Row Group. The converter and readers require planar edges and reject
+Parquet `GEOGRAPHY` columns and non-planar GeoParquet `edges`. Columns in a
 GeoParquet 1.1 GeoArrow encoding are converted to WKB, the only encoding 2.0
 allows. Pass
 `--geoparquet-version 1.1` for plain WKB `BYTE_ARRAY` columns, which readers

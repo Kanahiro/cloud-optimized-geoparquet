@@ -34,6 +34,8 @@ for a Web Mercator z0..=z17 pyramid of 512-pixel tiles (18 levels), as in
 MapLibre GL JS and deck.gl, since that's the most common viewer target. Pass `--resolution` to optimize for a different renderer.
 Supports GeoParquet 1.x and 2.0 with point, line, or polygon geometries, including Multi variants,
 in WKB or, when writing GeoParquet 2.0, a GeoParquet 1.1 GeoArrow encoding.
+The converter, validator, and reader require planar edges. They reject Parquet
+`GEOGRAPHY` columns and non-planar GeoParquet `edges`.
 
 ## Rendering overviews
 
@@ -196,8 +198,8 @@ gives each level roughly the detail of the next finer one.
   the largest value, `asc` keeps the smallest. Ignored when `--priority-column` is
   unset.
 - `--geoparquet-version` (default `2.0`) — GeoParquet version of the output, whatever the
-  input's version. `2.0` writes geometry as native Parquet `GEOMETRY`/`GEOGRAPHY` columns,
-  with geospatial statistics for each row group of a `GEOMETRY` column. Geometry columns in
+  input's version. `2.0` writes geometry as native Parquet `GEOMETRY` columns
+  with geospatial statistics for each row group. Geometry columns in
   a GeoParquet 1.1 GeoArrow encoding (`point`, `linestring`, `polygon` and their Multi
   variants) are converted to WKB, the only encoding 2.0 allows. `1.1` writes plain WKB
   `BYTE_ARRAY` columns, for readers without native geometry support; it leaves GeoArrow
@@ -209,7 +211,9 @@ The output file:
 - declares the GeoParquet version chosen with `--geoparquet-version` and stores geometry
   columns in that version's Parquet type;
 - trusts and preserves an existing `covering.bbox`, regardless of column name;
-- if no covering exists, appends one with a collision-free name (`bbox`, `bbox_`, ...);
+- if no covering exists, appends one with a collision-free name (`bbox`, `bbox_`, ...)
+  and Z bounds when coordinates have Z values;
+- preserves the file-level bbox when supplied and includes Z bounds when it computes one;
 - emits one or more row groups per level, written in coarse-to-fine order;
 - writes `geo.lod` metadata listing the `row_group_end` and `resolution` of each level,
   plus `geo.lod.overviews` when rendering overviews are generated.
@@ -401,7 +405,7 @@ without `geo.lod` may be valid GeoParquet, but fails this check.
 
 - `geo` metadata has `version`, `primary_column`, and `columns`, each column
   declaring `encoding` and `geometry_types`, and the primary column is present;
-- in GeoParquet 2.x, every geometry column is a Parquet `GEOMETRY` or `GEOGRAPHY` column;
+- in GeoParquet 2.x, every geometry column is a Parquet `GEOMETRY` column;
 - covering paths, when declared, refer to actual columns (missing statistics produce warnings);
 - `geo.lod` metadata is present with a non-empty `levels` array;
 - `row_group_end` values are non-decreasing and end at `num_row_groups - 1`;

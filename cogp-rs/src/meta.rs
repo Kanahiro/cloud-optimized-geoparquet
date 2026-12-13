@@ -7,6 +7,33 @@ pub const GEOPARQUET_VERSION: &str = "1.1.0";
 pub const OVERVIEWS_COLUMN: &str = "overviews";
 pub const GEOARROW_ENCODING: &str = "quantized_geoarrow";
 
+/// The layout and rendering code interpret every geometry edge in XY.
+pub(crate) fn ensure_planar_geometry(
+    schema: &parquet::schema::types::SchemaDescriptor,
+    geo: &serde_json::Value,
+) -> anyhow::Result<()> {
+    use parquet::basic::LogicalType;
+
+    for column in schema.columns() {
+        anyhow::ensure!(
+            !matches!(column.logical_type_ref(), Some(LogicalType::Geography(_))),
+            "Parquet GEOGRAPHY is unsupported (column `{}`)",
+            column.path().string()
+        );
+    }
+    if let Some(columns) = geo["columns"].as_object() {
+        for (name, column) in columns {
+            if let Some(edges) = column.get("edges") {
+                anyhow::ensure!(
+                    edges == "planar",
+                    "non-planar edges {edges} are unsupported (column `{name}`)"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The `geo.lod` object: feature-selection levels plus optional overviews.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LodMeta {

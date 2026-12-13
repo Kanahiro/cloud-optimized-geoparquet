@@ -191,6 +191,11 @@ export function extractGeoMeta(
   const geoJson = kv?.find(entry => entry.key === GEO_METADATA_KEY)?.value;
   if (!geoJson) throw new Error('not a GeoParquet file: missing `geo` key/value metadata');
   const geo = parseGeoMeta(geoJson);
+  for (const [name, column] of Object.entries(geo.columns)) {
+    if (column?.edges !== undefined && column.edges !== 'planar') {
+      throw new Error(`non-planar edges ${JSON.stringify(column.edges)} are unsupported (column \`${name}\`)`);
+    }
+  }
   if (!geo.lod) throw new Error('missing geo.lod metadata');
   const lod = parseLodMeta(JSON.stringify(geo.lod), numRowGroups);
   const family = geometryFamily(geo.columns[geo.primary_column]?.geometry_types ?? []);

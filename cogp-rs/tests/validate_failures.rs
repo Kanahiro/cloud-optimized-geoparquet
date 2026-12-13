@@ -179,7 +179,7 @@ fn validate_requires_native_geometry_type_for_geoparquet_2() {
     let mut geo = standard_geo();
     geo.version = "2.0.0".into();
     write_file(&p, 1, kv(Some(geo), Some(lod)));
-    assert_validate_fails(&p, "must be a Parquet GEOMETRY or GEOGRAPHY column");
+    assert_validate_fails(&p, "must be a Parquet GEOMETRY column");
 }
 
 #[test]

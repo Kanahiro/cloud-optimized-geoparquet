@@ -42,6 +42,29 @@ test('package exposes the reader and stable row identity as runtime APIs', async
   assert.deepEqual(Object.keys(api).sort(), ['CogpReader', 'MVT_BUFFER', 'MVT_EXTENT', 'geometryColumnFromWkb', 'toGeoArrow', 'toGeoJSON', 'toMvt']);
 });
 
+test('rejects non-planar edge metadata and the native GEOGRAPHY type', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const bytes = await readFile(new URL('../../../../test-data/refinement.parquet', import.meta.url));
+  const file = {
+    byteLength: bytes.length,
+    slice(start, end) {
+      return bytes.buffer.slice(bytes.byteOffset + start, bytes.byteOffset + end);
+    },
+  };
+  const reader = await CogpReader.fromAsyncBuffer(file, 'memory');
+  const metadata = structuredClone(reader.metadata);
+  const entry = metadata.key_value_metadata.find(item => item.key === 'geo');
+  const geo = JSON.parse(entry.value);
+  geo.columns[geo.primary_column].edges = 'vincenty';
+  entry.value = JSON.stringify(geo);
+  assert.throws(() => new CogpReader(file, metadata, 'memory'), /non-planar edges .* are unsupported/);
+
+  delete geo.columns[geo.primary_column].edges;
+  entry.value = JSON.stringify(geo);
+  metadata.schema.find(column => column.name === geo.primary_column).logical_type = { type: 'GEOGRAPHY' };
+  assert.throws(() => new CogpReader(file, metadata, 'memory'), /Parquet GEOGRAPHY is unsupported/);
+});
+
 test('HTTP readRow can read primary WKB with overview protection enabled', async () => {
   const {readFile} = await import('node:fs/promises');
   const bytes = await readFile(new URL('../../../../test-data/quantized-geoarrow-polygon.parquet', import.meta.url));
