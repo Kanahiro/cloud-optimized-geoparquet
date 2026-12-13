@@ -128,7 +128,7 @@ pub fn check(path: &Path) -> Result<Report> {
                 errors.push(e.to_string());
             }
             if lod.version.is_none() {
-                warnings.push("geo.lod.version is missing; reading the file as 2.0.0".into());
+                warnings.push("geo.lod.version is missing (required since 3.0.0)".into());
             }
             if file_meta.num_rows() == 0 {
                 errors.push("empty files must omit geo.lod".into());

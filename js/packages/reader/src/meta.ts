@@ -36,7 +36,7 @@ export function supportedOverviews(value: OverviewsMetadata | undefined): Suppor
 
 /** The `geo.lod` object: feature-selection levels plus optional overviews. */
 export interface LodMeta {
-  /** Absent in files written before the field existed, which follow 2.0.0. */
+  /** Absent in files written before 3.0.0, the first version with the field. */
   version?: string;
   levels: Level[];
   overviews?: OverviewsMetadata;
@@ -72,7 +72,7 @@ export interface GeoMeta {
 }
 
 /** Major version of the LoD extension this reader implements. */
-const LOD_MAJOR_VERSION = 2;
+const LOD_MAJOR_VERSION = 3;
 
 export function parseLodMeta(json: string, numRowGroups?: number): LodMeta {
   const parsed = JSON.parse(json) as LodMeta;

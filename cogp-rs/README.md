@@ -5,9 +5,9 @@ Rust reference CLI and reader library for the [Cloud Optimized GeoParquet Profil
 `convert` reorders the features of a GeoParquet file across row groups using
 point-grid density thinning, extent-based line/polygon visibility, and
 Sort-Tile-Recursive (STR) bbox packing inside each level. `validate` checks the
-structural rules and any declared rendering overviews in [SPEC.md](https://github.com/Kanahiro/cloud-optimized-geoparquet/blob/spec-v2.0.0/SPEC.md).
+structural rules and any declared rendering overviews in [SPEC.md](https://github.com/Kanahiro/cloud-optimized-geoparquet/blob/spec-v3.0.0/SPEC.md).
 
-Implements spec `2.1.0`, written to `geo.lod.version`. Files without a version are read as `2.0.0`.
+Implements spec `spec-v3.0.0`, written to `geo.lod.version`. Files without a version predate it and are still read.
 
 ## Install
 
@@ -39,7 +39,7 @@ The converter, validator, and reader require planar edges. They reject Parquet
 
 ## Rendering overviews
 
-The writer produces the optional [quantized rendering geometries](https://github.com/Kanahiro/cloud-optimized-geoparquet/blob/spec-v2.0.0/SPEC.md#geometry-representation).
+The writer produces the optional [quantized rendering geometries](https://github.com/Kanahiro/cloud-optimized-geoparquet/blob/spec-v3.0.0/SPEC.md#geometry-representation).
 The base layout remains `geo.lod`, without an independent version. Eligible
 line/polygon tables receive nested `quantized_geoarrow` int32 XY overviews; the primary geometry
 and source attributes remain unchanged. Null or empty geometries receive empty
