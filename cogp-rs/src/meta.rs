@@ -6,6 +6,8 @@ pub const GEOPARQUET_VERSION: &str = "1.1.0";
 /// Default overview column name used by the converter; readers use `overviews.column`.
 pub const OVERVIEWS_COLUMN: &str = "overviews";
 pub const GEOARROW_ENCODING: &str = "quantized_geoarrow";
+/// Version of the LoD extension this crate writes, recorded in `geo.lod.version`.
+pub const LOD_VERSION: &str = "3.0.0";
 
 /// The layout and rendering code interpret every geometry edge in XY.
 pub(crate) fn ensure_planar_geometry(
@@ -37,6 +39,9 @@ pub(crate) fn ensure_planar_geometry(
 /// The `geo.lod` object: feature-selection levels plus optional overviews.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LodMeta {
+    /// Absent in files written before 3.0.0, the first version with the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     pub levels: Vec<Level>,
     #[serde(
         default,
@@ -51,6 +56,19 @@ impl LodMeta {
     /// Physical schema and per-row values are checked separately by the validator.
     pub fn validate(&self, num_row_groups: usize) -> anyhow::Result<()> {
         use anyhow::ensure;
+        if let Some(version) = &self.version {
+            // A later major version may change what the levels mean.
+            let supported = LOD_VERSION.split('.').next();
+            let parts: Vec<_> = version.split('.').collect();
+            ensure!(
+                parts.len() == 3 && parts.iter().all(|part| part.parse::<u32>().is_ok()),
+                "geo.lod.version `{version}` is not MAJOR.MINOR.PATCH"
+            );
+            ensure!(
+                parts.first().copied() == supported,
+                "geo.lod.version `{version}` is unsupported (this reader implements {LOD_VERSION})"
+            );
+        }
         ensure!(!self.levels.is_empty(), "geo.lod.levels must be non-empty");
         ensure!(num_row_groups > 0, "file has zero row groups");
         let mut previous_end = -1;
@@ -376,6 +394,7 @@ mod tests {
     #[test]
     fn levels_are_independent_of_optional_overviews() {
         let metadata = LodMeta {
+            version: None,
             levels: vec![Level {
                 row_group_end: 0,
                 resolution: 1000.0,
@@ -388,6 +407,29 @@ mod tests {
         assert_eq!(
             serialized,
             json!({"levels": [{"row_group_end": 0, "resolution": 1000.0}]})
+        );
+    }
+
+    #[test]
+    fn version_gates_on_the_major_number() {
+        let with = |version: Option<&str>| LodMeta {
+            version: version.map(str::to_string),
+            levels: vec![Level {
+                row_group_end: 0,
+                resolution: 1.0,
+            }],
+            overviews: None,
+        };
+        // Absent in files that predate the field; later minors only add fields.
+        for version in [None, Some(LOD_VERSION), Some("3.0.1"), Some("3.99.0")] {
+            with(version).validate(1).unwrap();
+        }
+        for version in ["4.0.0", "2.0.0", "3.1", "3.x.0", ""] {
+            assert!(with(Some(version)).validate(1).is_err(), "{version}");
+        }
+        assert_eq!(
+            serde_json::to_value(with(Some(LOD_VERSION))).unwrap()["version"],
+            LOD_VERSION
         );
     }
 

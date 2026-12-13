@@ -539,6 +539,7 @@ mod tests {
                 columns: cols,
             };
             let lod = LodMeta {
+                version: None,
                 levels,
                 overviews: None,
             };
@@ -685,6 +686,7 @@ mod tests {
                 columns,
             };
             let lod = LodMeta {
+                version: None,
                 levels: vec![level(0, 1.0)],
                 overviews: None,
             };
@@ -769,6 +771,7 @@ mod tests {
     #[test]
     fn parse_geo_kv_rejects_missing_geo() {
         let lod = LodMeta {
+            version: None,
             levels: vec![],
             overviews: None,
         };

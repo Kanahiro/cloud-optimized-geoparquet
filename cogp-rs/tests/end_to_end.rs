@@ -186,6 +186,8 @@ fn convert_args(input: &std::path::Path, output: &std::path::Path) -> ConvertArg
         point_thinning_factor: 4.0,
         line_visibility_factor: 2.0,
         polygon_visibility_factor: 4.0,
+        line_thinning_factor: 4.0,
+        polygon_thinning_factor: 4.0,
         priority_column: None,
         priority_column_order: PriorityColumnOrder::Desc,
         geoparquet_version: GeoParquetVersion::V2_0,
@@ -1237,7 +1239,7 @@ fn preserves_null_empty_duplicate_rows_and_crs_metadata() {
         )))
     );
     assert_eq!(result["columns"]["geometry"]["future"], "preserve");
-    assert!(result["lod"].get("version").is_none());
+    assert_eq!(result["lod"]["version"], cogp::meta::LOD_VERSION);
     assert_ne!(result["lod"]["levels"][0]["resolution"], 42);
     let overview_column = result["lod"]["overviews"]["column"]
         .as_str()

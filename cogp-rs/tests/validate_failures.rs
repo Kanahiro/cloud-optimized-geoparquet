@@ -149,6 +149,7 @@ fn validate_happy_path_accepts_well_formed_file() {
     let tmp = TempDir::new("happy");
     let p = tmp.path().join("ok.parquet");
     let lod = LodMeta {
+        version: None,
         overviews: None,
         levels: vec![
             Level {
@@ -170,6 +171,7 @@ fn validate_requires_native_geometry_type_for_geoparquet_2() {
     let tmp = TempDir::new("native-type");
     let p = tmp.path().join("plain.parquet");
     let lod = LodMeta {
+        version: None,
         overviews: None,
         levels: vec![Level {
             row_group_end: 0,
@@ -187,6 +189,7 @@ fn validate_rejects_missing_geo() {
     let tmp = TempDir::new("missing-geo");
     let p = tmp.path().join("bad.parquet");
     let lod = LodMeta {
+        version: None,
         overviews: None,
         levels: vec![Level {
             row_group_end: 0,
@@ -233,6 +236,7 @@ fn validate_rejects_non_decreasing_resolution() {
     let tmp = TempDir::new("flat-resolution");
     let p = tmp.path().join("bad.parquet");
     let lod = LodMeta {
+        version: None,
         overviews: None,
         levels: vec![
             Level {
@@ -255,6 +259,7 @@ fn validate_rejects_non_increasing_row_group_end() {
     let tmp = TempDir::new("flat-rge");
     let p = tmp.path().join("bad.parquet");
     let lod = LodMeta {
+        version: None,
         overviews: None,
         levels: vec![
             Level {
@@ -277,6 +282,7 @@ fn validate_rejects_final_row_group_end_mismatch() {
     let p = tmp.path().join("bad.parquet");
     // File has 3 row groups, but levels stop at index 1 → 2 ≠ 3-1.
     let lod = LodMeta {
+        version: None,
         overviews: None,
         levels: vec![
             Level {
@@ -298,6 +304,7 @@ fn validate_rejects_negative_resolution() {
     let tmp = TempDir::new("neg-resolution");
     let p = tmp.path().join("bad.parquet");
     let lod = LodMeta {
+        version: None,
         overviews: None,
         levels: vec![Level {
             row_group_end: 0,
@@ -323,6 +330,7 @@ fn validate_rejects_missing_covering_column_in_schema() {
         },
     });
     let lod = LodMeta {
+        version: None,
         overviews: None,
         levels: vec![Level {
             row_group_end: 0,
@@ -338,6 +346,7 @@ fn validate_rejects_empty_levels() {
     let tmp = TempDir::new("empty-levels");
     let p = tmp.path().join("bad.parquet");
     let lod = LodMeta {
+        version: None,
         levels: vec![],
         overviews: None,
     };
@@ -352,6 +361,7 @@ fn repeated_boundaries_and_optional_covering_are_valid() {
     let mut geo = standard_geo();
     geo.columns.get_mut("geometry").unwrap().covering = None;
     let layout = LodMeta {
+        version: None,
         overviews: None,
         levels: vec![
             Level {
@@ -412,6 +422,7 @@ fn reader_rejects_invalid_prefix_before_selection() {
             kv(
                 Some(standard_geo()),
                 Some(LodMeta {
+                    version: None,
                     levels,
                     overviews: None,
                 }),

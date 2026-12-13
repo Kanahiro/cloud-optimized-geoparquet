@@ -5,9 +5,9 @@ Rust reference CLI and reader library for the [Cloud Optimized GeoParquet Profil
 `convert` reorders the features of a GeoParquet file across row groups using
 point-grid density thinning, extent-based line/polygon visibility, and
 Sort-Tile-Recursive (STR) bbox packing inside each level. `validate` checks the
-structural rules and any declared rendering overviews in [SPEC.md](https://github.com/Kanahiro/cloud-optimized-geoparquet/blob/spec-v2.0.0/SPEC.md).
+structural rules and any declared rendering overviews in [SPEC.md](https://github.com/Kanahiro/cloud-optimized-geoparquet/blob/spec-v3.0.0/SPEC.md).
 
-Implements spec `spec-v2.0.0`.
+Implements spec `spec-v3.0.0`, written to `geo.lod.version`. Files without a version predate it and are still read.
 
 ## Install
 
@@ -39,7 +39,7 @@ The converter, validator, and reader require planar edges. They reject Parquet
 
 ## Rendering overviews
 
-The writer produces the optional [quantized rendering geometries](https://github.com/Kanahiro/cloud-optimized-geoparquet/blob/spec-v2.0.0/SPEC.md#geometry-representation).
+The writer produces the optional [quantized rendering geometries](https://github.com/Kanahiro/cloud-optimized-geoparquet/blob/spec-v3.0.0/SPEC.md#geometry-representation).
 The base layout remains `geo.lod`, without an independent version. Eligible
 line/polygon tables receive nested `quantized_geoarrow` int32 XY overviews; the primary geometry
 and source attributes remain unchanged. Null or empty geometries receive empty
@@ -170,10 +170,10 @@ gives each level roughly the detail of the next finer one.
 - `--point-thinning-factor` (default `4`) — point-like features (WKB
   `Point` / `MultiPoint`) thin on a grid this many times coarser per axis
   than the level Resolution, yielding approximately `factor²` fewer points than a
-  factor of `1`, which keeps one winner per Resolution-sized cell. Grid thinning
-  applies only to points: lines and
-  polygons are assigned as soon as they meet their visibility threshold,
-  because a bbox center cannot represent an extended geometry's footprint.
+  factor of `1`, which keeps one winner per Resolution-sized cell. One winner
+  per cell applies only to points: a bbox center cannot represent an extended
+  geometry's footprint, so lines and polygons enter at their visibility
+  threshold and are limited only by the pooled density below.
 - `--line-visibility-factor` (default `4`) — coarsest level at which a
   LineString is considered independently meaningful: its bbox diagonal must
   reach `factor · Resolution` of that level. Lines are 1D so a diagonal equal to
@@ -186,12 +186,26 @@ gives each level roughly the detail of the next finer one.
   `--line-visibility-factor`: a polygon below the threshold is excluded from
   that level and deferred to a finer one. The default keeps coarse levels from
   being crowded by tiny polygons.
+- `--line-thinning-factor` / `--polygon-thinning-factor` (default `4`) — density
+  limit for lines and polygons that already meet their visibility threshold.
+  The limit averages one feature per `factor²` resolution units, the density
+  the point grid allows, but is pooled: a cell `16 · factor` units wide holds
+  256 features, counted by bbox center and including those of coarser levels.
+  Neighbors therefore do not knock each other out; only a cell over its
+  capacity defers features, lowest priority first, to the next level, where
+  cells are smaller. The defaults leave typical data unchanged and bound the
+  rows a viewport can match in very dense or heavily overlapping data, such as
+  stacked GPS traces. Raise a factor to thin earlier; `0` removes the limit.
+  As with point thinning, features are counted where their bbox center lies.
 - `--priority-column` — attribute column that decides which feature wins when several
-  points contend for the same thinning cell. When set it is the primary criterion: the
+  contend for the same thinning cell. When set it is the primary criterion: the
   higher-ranked feature survives to coarser levels, so the more important one is
-  kept (e.g. keep the higher-population city). Bbox size
+  kept (e.g. keep the higher-population city, or the higher road class). Bbox size
   only breaks ties between equal-valued features — and then a deterministic
-  row-index hash. It does not affect line or polygon level assignment. The column
+  row-index hash. Points always compete; lines and polygons compete only in
+  cells over their density limit, so raise `--line-thinning-factor` or
+  `--polygon-thinning-factor` to let this column decide more of their levels.
+  It never admits a line or polygon below its visibility threshold. The column
   must be rank-able (numeric, boolean, or string); rows whose value is null always
   lose the tie.
 - `--priority-column-order` (default `desc`) — direction for `--priority-column`: `desc` keeps
@@ -408,6 +422,8 @@ without `geo.lod` may be valid GeoParquet, but fails this check.
 - in GeoParquet 2.x, every geometry column is a Parquet `GEOMETRY` column;
 - covering paths, when declared, refer to actual columns (missing statistics produce warnings);
 - `geo.lod` metadata is present with a non-empty `levels` array;
+- `geo.lod.version`, when present, has a supported major number (a missing
+  version produces a warning);
 - `row_group_end` values are non-decreasing and end at `num_row_groups - 1`;
 - `resolution` values are positive, finite, and strictly decreasing;
 - when overviews are declared: the column exists and differs from the primary

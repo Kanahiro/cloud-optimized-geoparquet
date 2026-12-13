@@ -187,8 +187,9 @@ Index: Parquet has no page-level geospatial statistics.
 
 1. **Assign each feature to the coarsest level where it is visible.** Each level
    has a rendering resolution. Lines and polygons enter once their bbox is large
-   enough to see at that resolution. Points are thinned on a grid so each cell
-   keeps one point per level. Everything else, including null and empty
+   enough to see at that resolution; where they are denser than a pooled limit,
+   the lowest-priority ones wait for a finer level. Points are thinned on a grid
+   so each cell keeps one point per level. Everything else, including null and empty
    geometries, goes to the finest level; no rows are dropped.
 2. **Write levels coarse to fine.** A Row Group never mixes levels, so each
    level ends on a Row Group boundary recorded in `geo.lod.levels`.

@@ -28,18 +28,20 @@ test('open disables the browser cache for HEAD and range requests', async () => 
     },
   }));
 
+  // The length and the file tail are requested together; the 8-byte file
+  // fits in the tail, so the trailer needs no request of its own.
   assert.equal(receivedInits.length, 2);
   assert.ok(receivedInits.every(init => init.cache === 'no-store'));
   assert.ok(receivedInits.every(init => init.credentials === 'include'));
-  assert.equal(receivedInits[0].method, 'HEAD');
-  const headers = new Headers(receivedInits[1].headers);
+  assert.equal(receivedInits.filter(init => init.method === 'HEAD').length, 1);
+  const headers = new Headers(receivedInits.find(init => init.method !== 'HEAD').headers);
   assert.equal(headers.get('X-Test'), 'preserved');
-  assert.equal(headers.get('Range'), 'bytes=0-7');
+  assert.equal(headers.get('Range'), 'bytes=-65536');
 });
 
 test('package exposes the reader and stable row identity as runtime APIs', async () => {
   const api = await import('../dist/index.js');
-  assert.deepEqual(Object.keys(api).sort(), ['CogpReader', 'MVT_BUFFER', 'MVT_EXTENT', 'geometryColumnFromWkb', 'toGeoArrow', 'toGeoJSON', 'toMvt']);
+  assert.deepEqual(Object.keys(api).sort(), ['CogpReader', 'FileChangedError', 'MVT_BUFFER', 'MVT_EXTENT', 'geometryColumnFromWkb', 'toGeoArrow', 'toGeoJSON', 'toMvt']);
 });
 
 test('rejects non-planar edge metadata and the native GEOGRAPHY type', async () => {

@@ -80,6 +80,7 @@ The extension adds an OPTIONAL `lod` (level of detail) object to the GeoParquet 
 
 | Field | Type | Description |
 | --- | --- | --- |
+| `version` | string | **REQUIRED.** Version of this extension the file follows, as `MAJOR.MINOR.PATCH`. This document defines `3.0.0`. |
 | `levels` | array of objects | **REQUIRED.** Non-empty list of levels, ordered from coarse to fine. |
 | `levels[].row_group_end` | integer | **REQUIRED.** Zero-based, inclusive end of the selected row group prefix. |
 | `levels[].resolution` | number | **REQUIRED.** Positive, finite nominal rendering resolution in the primary geometry column's CRS units. |
@@ -96,6 +97,7 @@ contract does not depend on them:
 
 ```json
 {
+  "version": "3.0.0",
   "levels": [
     { "row_group_end": 0, "resolution": 1000 },
     { "row_group_end": 2, "resolution": 100 },
@@ -159,7 +161,15 @@ Readers that do not support this extension can ignore `lod` and read the file as
 
 Readers that do not implement overviews, or do not support the declared encoding, read the lossless primary geometry. An unsupported encoding is not invalid LoD metadata: readers MAY still use valid level boundaries for feature selection. Readers MUST NOT decode an unsupported encoding as though it were a supported one.
 
-Readers MUST ignore unrecognized fields within `lod`. This proposal does not introduce an independent extension version field.
+Readers MUST ignore unrecognized fields within `lod`.
+
+### Version
+
+`version` identifies the revision of this extension, independently of the GeoParquet version declared in `geo.version`. A change that an existing reader can safely ignore, such as a new optional field or overview encoding, increments MINOR or PATCH. A change to the meaning of the fields a reader relies on to select row groups or rendering geometries increments MAJOR.
+
+Readers MUST NOT use `lod` to exclude row groups or to select overviews when `version` has a MAJOR number they do not implement, or is not of the form `MAJOR.MINOR.PATCH`. They MAY read such a file as ordinary GeoParquet. Readers MUST accept a higher MINOR or PATCH number than the one they implement.
+
+`3.0.0` is the first version to carry this field; the layout is otherwise that of `2.0.0`. Files written before it have no `version`. Readers SHOULD accept a missing `version`, and validators SHOULD report it.
 
 ## Reader behavior
 
@@ -207,7 +217,7 @@ Any operation that changes row order, row group boundaries, feature membership, 
 
 ## Validation
 
-A structural validator can check the metadata types, non-empty levels, positive finite and strictly decreasing resolutions, and non-decreasing row group boundaries. It can verify that each boundary is within the footer's row group count and that the final boundary includes the last row group. It can also validate the underlying GeoParquet file.
+A structural validator can check the metadata types, the `version`, non-empty levels, positive finite and strictly decreasing resolutions, and non-decreasing row group boundaries. It can verify that each boundary is within the footer's row group count and that the final boundary includes the last row group. It can also validate the underlying GeoParquet file.
 
 Structural validation confirms only that the metadata is consistent with the file's row groups. It does not verify that every source row was preserved, nor that early levels form a useful coarse view; both require comparison with the source data or dataset-specific evaluation.
 
