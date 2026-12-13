@@ -1,6 +1,8 @@
 # @cogp/reader
 
 Read [Cloud Optimized GeoParquet](https://github.com/Kanahiro/cloud-optimized-geoparquet) in a browser using HTTP range requests. Files need `geo.lod` metadata from the [COGP specification](https://github.com/Kanahiro/cloud-optimized-geoparquet/blob/main/SPEC.md).
+The reader supports planar geometry edges. It rejects Parquet `GEOGRAPHY`
+columns and non-planar GeoParquet `edges`.
 
 ```sh
 npm install @cogp/reader

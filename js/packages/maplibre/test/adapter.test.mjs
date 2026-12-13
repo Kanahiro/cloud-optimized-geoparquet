@@ -110,9 +110,10 @@ test('multiple files become named MVT layers with projected properties', async (
       maxRowsPerTile: 5,
     },
     roads: { url: 'https://example.com/refinement.parquet', properties: {} },
-  }).replace('{z}/{x}/{y}', '0/0/0')).config;
+  }).replace('{z}/{x}/{y}', '2/2/1')).config;
   const getReader = url => readers.get(url);
-  const bytes = await renderTile(config, 0, 0, 0, getReader);
+  // The fixture polygons are too small to have overview geometry below zoom 2.
+  const bytes = await renderTile(config, 2, 2, 1, getReader);
   const tile = new VectorTile(new Pbf(new Uint8Array(bytes)));
   assert.deepEqual(Object.keys(tile.layers).sort(), ['buildings', 'roads']);
   assert.ok(tile.layers.buildings.length > 0);
@@ -125,8 +126,8 @@ test('multiple files become named MVT layers with projected properties', async (
 
 test('omitted options read every attribute and leave row count unlimited', async () => {
   const reader = await fixtureReader('attribute-encodings');
-  const config = parseTileUrl(cogpUrl({ parcels: { url: 'https://example.com/attributes.parquet' } }).replace('{z}/{x}/{y}', '0/0/0')).config;
-  const bytes = await renderTile(config, 0, 0, 0, async () => reader);
+  const config = parseTileUrl(cogpUrl({ parcels: { url: 'https://example.com/attributes.parquet' } }).replace('{z}/{x}/{y}', '2/2/1')).config;
+  const bytes = await renderTile(config, 2, 2, 1, async () => reader);
   const tile = new VectorTile(new Pbf(new Uint8Array(bytes)));
   assert.ok(tile.layers.parcels.length > 5);
   assert.ok('name' in tile.layers.parcels.feature(0).properties);

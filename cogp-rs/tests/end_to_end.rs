@@ -13,7 +13,7 @@ use arrow::array::{
     StructArray,
 };
 use arrow::datatypes::{DataType, Field, Fields, Schema};
-use cogp::convert::{ConvertArgs, PriorityColumnOrder};
+use cogp::convert::{ConvertArgs, GeoParquetVersion, PriorityColumnOrder};
 use cogp::meta::{BboxCovering, Covering, GeoColumn, GeoMeta, GEO_METADATA_KEY};
 use cogp::reader::Reader;
 use parquet::arrow::ArrowWriter;
@@ -65,11 +65,41 @@ impl Drop for TempDir {
 /// Build a small GeoParquet file with a Polygon column plus a string and int
 /// attribute, mirroring the shape of a real building / parcels dataset.
 fn write_input(path: &std::path::Path) {
-    let schema = Arc::new(Schema::new(vec![
+    write_versioned_input(path, "1.1.0");
+}
+
+/// GeoParquet 2.x stores geometry as the native Parquet `GEOMETRY` type, which
+/// arrow-rs maps to and from the `geoarrow.wkb` extension type.
+fn input_schema(version: &str) -> Arc<Schema> {
+    let mut geometry = Field::new("geometry", DataType::Binary, false);
+    if version.starts_with("2.") {
+        geometry.set_metadata(
+            [
+                ("ARROW:extension:name", "geoarrow.wkb"),
+                ("ARROW:extension:metadata", r#"{"crs":"OGC:CRS84"}"#),
+            ]
+            .map(|(key, value)| (key.to_string(), value.to_string())),
+        );
+    }
+    Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
         Field::new("name", DataType::Utf8, false),
-        Field::new("geometry", DataType::Binary, false),
-    ]));
+        geometry,
+    ]))
+}
+
+fn write_versioned_input(path: &std::path::Path, version: &str) {
+    write_input_with_arrow_schema(path, version, version);
+}
+
+/// `arrow_schema_version` selects the embedded Arrow schema, which other
+/// writers do not always keep in step with the Parquet geometry type.
+fn write_input_with_arrow_schema(
+    path: &std::path::Path,
+    version: &str,
+    arrow_schema_version: &str,
+) {
+    let schema = input_schema(version);
 
     // 40 polygons spread across a 4×10 grid; sizes vary so visibility
     // gating has something to do.
@@ -116,18 +146,25 @@ fn write_input(path: &std::path::Path) {
     );
     let geo = GeoMeta {
         lod: None,
-        version: "1.1.0".into(),
+        version: version.into(),
         primary_column: "geometry".into(),
         columns: cols,
     };
 
     let file = File::create(path).unwrap();
-    let props = parquet::file::properties::WriterProperties::builder().build();
-    let mut writer = ArrowWriter::try_new(file, schema, Some(props)).unwrap();
+    let options =
+        parquet::arrow::arrow_writer::ArrowWriterOptions::new().with_skip_arrow_metadata(true);
+    let mut writer = ArrowWriter::try_new_with_options(file, schema, options).unwrap();
     writer.write(&batch).unwrap();
     writer.append_key_value_metadata(KeyValue {
         key: GEO_METADATA_KEY.to_string(),
         value: Some(serde_json::to_string(&geo).unwrap()),
+    });
+    writer.append_key_value_metadata(KeyValue {
+        key: "ARROW:schema".to_string(),
+        value: Some(parquet::arrow::encode_arrow_schema(&input_schema(
+            arrow_schema_version,
+        ))),
     });
     writer.close().unwrap();
 }
@@ -151,6 +188,7 @@ fn convert_args(input: &std::path::Path, output: &std::path::Path) -> ConvertArg
         polygon_visibility_factor: 4.0,
         priority_column: None,
         priority_column_order: PriorityColumnOrder::Desc,
+        geoparquet_version: GeoParquetVersion::V2_0,
     }
 }
 
@@ -357,6 +395,399 @@ fn convert_reader_validate_pipeline() {
         }
         other => panic!("bbox must be a struct, got {other:?}"),
     }
+}
+
+/// The primary geometry's Parquet logical type and geospatial statistics.
+fn geometry_column(
+    path: &std::path::Path,
+) -> (
+    Option<parquet::basic::LogicalType>,
+    Vec<Option<parquet::geospatial::statistics::GeospatialStatistics>>,
+) {
+    use parquet::file::reader::FileReader;
+    let reader =
+        parquet::file::reader::SerializedFileReader::new(File::open(path).unwrap()).unwrap();
+    let metadata = reader.metadata();
+    let schema = metadata.file_metadata().schema_descr();
+    let index = (0..schema.num_columns())
+        .find(|&index| schema.column(index).name() == "geometry")
+        .unwrap();
+    (
+        schema.column(index).logical_type_ref().cloned(),
+        metadata
+            .row_groups()
+            .iter()
+            .map(|group| group.column(index).geo_statistics().cloned())
+            .collect(),
+    )
+}
+
+#[test]
+fn geoparquet_version_selects_the_geometry_type_whatever_the_input() {
+    let tmp = TempDir::new("geoparquet-version");
+    let input = tmp.path().join("input.parquet");
+    let output = tmp.path().join("output.parquet");
+    // The embedded Arrow schema of an input need not agree with its Parquet type.
+    for (input_version, arrow_schema_version) in [
+        ("1.1.0", "1.1.0"),
+        ("1.1.0", "2.0.0"),
+        ("2.0.0", "2.0.0"),
+        ("2.0.0", "1.1.0"),
+    ] {
+        write_input_with_arrow_schema(&input, input_version, arrow_schema_version);
+        for (version, expected) in [
+            (GeoParquetVersion::V2_0, "2.0.0"),
+            (GeoParquetVersion::V1_1, "1.1.0"),
+        ] {
+            let mut args = convert_args(&input, &output);
+            args.geoparquet_version = version;
+            cogp::convert::run(args).unwrap();
+            cogp::validate::run(&output).unwrap();
+
+            let (logical_type, statistics) = geometry_column(&output);
+            if version == GeoParquetVersion::V2_0 {
+                // An omitted Parquet CRS is OGC:CRS84, as is an omitted GeoParquet one.
+                assert_eq!(
+                    logical_type,
+                    Some(parquet::basic::LogicalType::geometry(None))
+                );
+                // Native statistics bound each row group even though the bbox covering,
+                // not the geometry column, carries the page-level statistics.
+                for group in &statistics {
+                    let bbox = group.as_ref().unwrap().bounding_box().unwrap();
+                    assert!(bbox.get_xmin() < bbox.get_xmax() && bbox.get_ymin() < bbox.get_ymax());
+                }
+            } else {
+                assert_eq!(logical_type, None);
+                assert!(statistics.iter().all(Option::is_none));
+            }
+
+            let reader = Reader::open(&output).unwrap();
+            assert_eq!(reader.geo_meta().version, expected, "from {input_version}");
+            assert!(reader.has_overviews());
+            let groups: Vec<usize> = (0..reader.num_row_groups()).collect();
+            let rows: usize = reader
+                .sync_batch_reader(File::open(&output).unwrap(), &groups)
+                .unwrap()
+                .map(|batch| {
+                    let batch = batch.unwrap();
+                    let geometry = batch.column_by_name("geometry").unwrap();
+                    assert!(geometry.as_any().is::<BinaryArray>());
+                    batch.num_rows()
+                })
+                .sum();
+            assert_eq!(rows, 40);
+        }
+    }
+}
+
+#[test]
+fn converts_binary_view_with_z_covering_and_geometry_nullability() {
+    use arrow::array::{AsArray, BinaryViewArray};
+    use arrow::datatypes::Float64Type;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use serde_json::json;
+
+    let tmp = TempDir::new("xyz-bbox");
+    let input = tmp.path().join("input.parquet");
+    let output = tmp.path().join("output.parquet");
+    let mut header = vec![1];
+    header.extend(1002u32.to_le_bytes()); // ISO WKB LineString Z
+    let mut line = header.clone();
+    line.extend(2u32.to_le_bytes());
+    for coordinate in [4.0_f64, 8.0, 30.0, 7.0, 2.0, -5.0] {
+        line.extend(coordinate.to_le_bytes());
+    }
+    let mut empty = header;
+    empty.extend(0u32.to_le_bytes());
+    let geometry = BinaryViewArray::from(vec![None, Some(empty.as_slice()), Some(line.as_slice())]);
+    let file = input_schema("2.0.0");
+    let field = file
+        .field(2)
+        .clone()
+        .with_data_type(DataType::BinaryView)
+        .with_nullable(true);
+    let schema = Arc::new(Schema::new(vec![field]));
+    let geo = json!({"version":"2.0.0", "primary_column":"geometry", "columns":{
+        "geometry":{"encoding":"WKB", "geometry_types":["LineString Z"]}
+    }});
+    let mut writer =
+        ArrowWriter::try_new(File::create(&input).unwrap(), schema.clone(), None).unwrap();
+    writer.append_key_value_metadata(KeyValue::new("geo".into(), geo.to_string()));
+    writer
+        .write(&RecordBatch::try_new(schema, vec![Arc::new(geometry)]).unwrap())
+        .unwrap();
+    writer.close().unwrap();
+
+    for version in [GeoParquetVersion::V2_0, GeoParquetVersion::V1_1] {
+        let mut args = convert_args(&input, &output);
+        args.geoparquet_version = version;
+        cogp::convert::run(args).unwrap();
+        cogp::validate::run(&output).unwrap();
+        let reader = Reader::open(&output).unwrap();
+        assert_eq!(
+            reader.geo_meta().columns["geometry"].bbox.as_deref(),
+            Some([4.0, 2.0, -5.0, 7.0, 8.0, 30.0].as_slice())
+        );
+        let batches = ParquetRecordBatchReaderBuilder::try_new(File::open(&output).unwrap())
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut seen = [false; 3];
+        for batch in batches {
+            let batch = batch.unwrap();
+            assert!(batch
+                .schema()
+                .field_with_name("bbox")
+                .unwrap()
+                .is_nullable());
+            let geometry = batch.column_by_name("geometry").unwrap().as_binary::<i64>();
+            let bbox = batch.column_by_name("bbox").unwrap().as_struct();
+            let zmin = bbox
+                .column_by_name("zmin")
+                .unwrap()
+                .as_primitive::<Float64Type>();
+            let zmax = bbox
+                .column_by_name("zmax")
+                .unwrap()
+                .as_primitive::<Float64Type>();
+            for (row, geometry) in geometry.iter().enumerate() {
+                if let Some(wkb) = geometry {
+                    assert!(bbox.is_valid(row));
+                    if wkb == empty {
+                        assert!(zmin.is_null(row) && zmax.is_null(row));
+                        seen[1] = true;
+                    } else {
+                        assert_eq!(wkb, line);
+                        assert_eq!([zmin.value(row), zmax.value(row)], [-5.0, 30.0]);
+                        seen[2] = true;
+                    }
+                } else {
+                    assert!(bbox.is_null(row));
+                    seen[0] = true;
+                }
+            }
+        }
+        assert_eq!(seen, [true; 3]);
+    }
+}
+
+#[test]
+fn empty_native_output_keeps_referenced_crs_metadata() {
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::basic::LogicalType;
+    use serde_json::json;
+
+    let tmp = TempDir::new("empty-crs");
+    let input = tmp.path().join("input.parquet");
+    let output = tmp.path().join("output.parquet");
+    let crs = json!({"type":"GeographicCRS", "name":"Example CRS"});
+    let geo = json!({"version":"2.0.0", "primary_column":"geometry", "columns":{
+        "geometry":{"encoding":"WKB", "geometry_types":[], "crs":crs}
+    }});
+    let mut field = input_schema("2.0.0").field(2).clone();
+    field.metadata_mut().insert(
+        "ARROW:extension:metadata",
+        r#"{"crs":"projjson:custom_crs"}"#,
+    );
+    let schema = Arc::new(Schema::new(vec![field]));
+    let mut input_writer =
+        ArrowWriter::try_new(File::create(&input).unwrap(), schema, None).unwrap();
+    input_writer.append_key_value_metadata(KeyValue::new("geo".into(), geo.to_string()));
+    input_writer.append_key_value_metadata(KeyValue::new("custom_crs".into(), crs.to_string()));
+    input_writer.close().unwrap();
+
+    cogp::convert::run(convert_args(&input, &output)).unwrap();
+    cogp::validate::run(&output).unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&output).unwrap()).unwrap();
+    let metadata = reader.metadata().file_metadata();
+    assert_eq!(metadata.num_rows(), 0);
+    assert_eq!(
+        metadata.schema_descr().column(0).logical_type_ref(),
+        Some(&LogicalType::geometry(Some("projjson:custom_crs".into())))
+    );
+    let footer = metadata.key_value_metadata().unwrap();
+    assert!(footer.contains(&KeyValue::new("custom_crs".into(), crs.to_string())));
+}
+
+#[test]
+fn converter_validator_and_reader_reject_non_planar_geometry() {
+    use serde_json::json;
+
+    let tmp = TempDir::new("non-planar");
+    let input = tmp.path().join("input.parquet");
+    let output = tmp.path().join("output.parquet");
+    let polygon = wkb::polygon(&[(0.0, 0.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)]);
+    for (version, message) in [
+        ("1.1.0", "non-planar edges"),
+        ("2.0.0", "Parquet GEOGRAPHY"),
+    ] {
+        let mut geo = json!({"version":version, "primary_column":"geometry", "columns":{
+            "geometry":{"encoding":"WKB", "geometry_types":["Polygon"]}
+        }, "lod":{"levels":[{"row_group_end":0, "resolution":1.0}]}});
+        let mut field = input_schema("1.1.0").field(2).clone();
+        if version == "1.1.0" {
+            geo["columns"]["geometry"]["edges"] = "spherical".into();
+        } else {
+            field.set_metadata(std::collections::HashMap::from([
+                ("ARROW:extension:name".into(), "geoarrow.wkb".into()),
+                (
+                    "ARROW:extension:metadata".into(),
+                    r#"{"edges":"spherical"}"#.into(),
+                ),
+            ]));
+        }
+        let schema = Arc::new(Schema::new(vec![field]));
+        let geometry = Arc::new(BinaryArray::from(vec![polygon.as_slice()]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![geometry]).unwrap();
+        let mut writer = ArrowWriter::try_new(File::create(&input).unwrap(), schema, None).unwrap();
+        writer.append_key_value_metadata(KeyValue::new("geo".into(), geo.to_string()));
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let error = cogp::convert::run(convert_args(&input, &output)).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+        assert!(!output.exists());
+        let report = cogp::validate::check(&input).unwrap();
+        assert!(
+            report.errors.iter().any(|error| error.contains(message)),
+            "{report:?}"
+        );
+        let error = Reader::open(&input)
+            .err()
+            .expect("non-planar geometry was accepted");
+        assert!(error.to_string().contains(message), "{error}");
+    }
+}
+
+#[test]
+fn geoarrow_encodings_become_wkb_in_geoparquet_2() {
+    use arrow::buffer::{NullBuffer, OffsetBuffer};
+    let tmp = TempDir::new("geoarrow");
+    let input = tmp.path().join("input.parquet");
+    let output = tmp.path().join("output.parquet");
+
+    // GeoParquet 1.1 `polygon` and `point` encodings: nested lists of x/y structs.
+    let n = 12usize;
+    let corners = |i: usize| {
+        let (x, y) = ((i % 4) as f64, (i / 4) as f64);
+        [
+            (x, y),
+            (x + 0.5, y),
+            (x + 0.5, y + 0.5),
+            (x, y + 0.5),
+            (x, y),
+        ]
+    };
+    let xy = |points: Vec<(f64, f64)>| -> ArrayRef {
+        let (x, y): (Vec<f64>, Vec<f64>) = points.into_iter().unzip();
+        Arc::new(StructArray::from(vec![
+            (
+                Arc::new(Field::new("x", DataType::Float64, false)),
+                Arc::new(Float64Array::from(x)) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("y", DataType::Float64, false)),
+                Arc::new(Float64Array::from(y)) as ArrayRef,
+            ),
+        ]))
+    };
+    let list = |values: ArrayRef, lengths: Vec<usize>, nulls: Option<NullBuffer>| -> ArrayRef {
+        Arc::new(ListArray::new(
+            Arc::new(Field::new_list_field(values.data_type().clone(), false)),
+            OffsetBuffer::from_lengths(lengths),
+            values,
+            nulls,
+        ))
+    };
+    // Row 5 has no geometry.
+    let present: Vec<usize> = (0..n).filter(|i| *i != 5).collect();
+    let rings = list(
+        xy(present.iter().flat_map(|i| corners(*i)).collect()),
+        vec![5; present.len()],
+        None,
+    );
+    let polygons = list(
+        rings,
+        (0..n).map(|i| usize::from(i != 5)).collect(),
+        Some(NullBuffer::from_iter((0..n).map(|i| i != 5))),
+    );
+    let centroids = xy((0..n).map(|i| (i as f64 + 0.25, 0.25)).collect());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        // The annotation of the input encoding must not survive the conversion.
+        Field::new("geometry", polygons.data_type().clone(), true).with_metadata(
+            std::collections::HashMap::from([(
+                "ARROW:extension:name".to_string(),
+                "geoarrow.polygon".to_string(),
+            )]),
+        ),
+        Field::new("centroid", centroids.data_type().clone(), false),
+    ]));
+    let ids: ArrayRef = Arc::new(Int32Array::from_iter_values(0..n as i32));
+    let batch = RecordBatch::try_new(schema.clone(), vec![ids, polygons, centroids]).unwrap();
+    let mut writer = ArrowWriter::try_new(File::create(&input).unwrap(), schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.append_key_value_metadata(KeyValue {
+        key: GEO_METADATA_KEY.to_string(),
+        value: Some(
+            serde_json::json!({"version": "1.1.0", "primary_column": "geometry", "columns": {
+                "geometry": {"encoding": "polygon", "geometry_types": ["Polygon"]},
+                "centroid": {"encoding": "point", "geometry_types": ["Point"]},
+            }})
+            .to_string(),
+        ),
+    });
+    writer.close().unwrap();
+
+    cogp::convert::run(convert_args(&input, &output)).unwrap();
+    cogp::validate::run(&output).unwrap();
+
+    let reader = Reader::open(&output).unwrap();
+    let geo = serde_json::to_value(reader.geo_meta()).unwrap();
+    assert_eq!(geo["version"], "2.0.0");
+    let root = reader
+        .parquet_metadata()
+        .file_metadata()
+        .schema_descr()
+        .root_schema();
+    for name in ["geometry", "centroid"] {
+        assert_eq!(geo["columns"][name]["encoding"], "WKB");
+        let field = root.get_fields().iter().find(|field| field.name() == name);
+        assert_eq!(
+            field.unwrap().get_basic_info().logical_type_ref(),
+            Some(&parquet::basic::LogicalType::geometry(None))
+        );
+    }
+    let groups: Vec<usize> = (0..reader.num_row_groups()).collect();
+    let mut seen = 0;
+    for batch in reader
+        .sync_batch_reader(File::open(&output).unwrap(), &groups)
+        .unwrap()
+    {
+        let batch = batch.unwrap();
+        let column = |name: &str| batch.column_by_name(name).unwrap().clone();
+        let ids = column("id");
+        let ids = ids.as_any().downcast_ref::<Int32Array>().unwrap();
+        let geometry = column("geometry");
+        let geometry = geometry.as_any().downcast_ref::<BinaryArray>().unwrap();
+        let centroid = column("centroid");
+        let centroid = centroid.as_any().downcast_ref::<BinaryArray>().unwrap();
+        for row in 0..batch.num_rows() {
+            let id = ids.value(row) as usize;
+            if id == 5 {
+                assert!(geometry.is_null(row));
+            } else {
+                assert_eq!(geometry.value(row), wkb::polygon(&corners(id)));
+            }
+            let mut point = vec![1, 1, 0, 0, 0];
+            point.extend_from_slice(&(id as f64 + 0.25).to_le_bytes());
+            point.extend_from_slice(&0.25f64.to_le_bytes());
+            assert_eq!(centroid.value(row), point);
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, n);
 }
 
 #[test]
@@ -798,6 +1229,13 @@ fn preserves_null_empty_duplicate_rows_and_crs_metadata() {
         result["columns"]["geometry"]["crs"],
         serde_json::Value::Null
     );
+    // A null GeoParquet CRS is unknown, which the Parquet type spells `srid:0`.
+    assert_eq!(
+        geometry_column(&output).0,
+        Some(parquet::basic::LogicalType::geometry(Some(
+            "srid:0".to_string()
+        )))
+    );
     assert_eq!(result["columns"]["geometry"]["future"], "preserve");
     assert!(result["lod"].get("version").is_none());
     assert_ne!(result["lod"]["levels"][0]["resolution"], 42);
@@ -898,6 +1336,7 @@ fn empty_input_omits_extension() {
     )
     .unwrap();
     assert!(geo.get("lod").is_none());
+    assert_eq!(geo["version"], "2.0.0");
 }
 
 #[test]

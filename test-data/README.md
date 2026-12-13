@@ -11,6 +11,10 @@ LineStrings with IDs 0 and 1. ID 0 enters at resolution 8; ID 1 enters at
 resolution 1. Coordinates are deliberately chosen so quantization changes the
 overview bounds. The producer writes MultiLineString overviews.
 
+These four and `attribute-encodings.parquet` are producer output: GeoParquet 2.0,
+the producer's default, with a native Parquet `GEOMETRY` column. The other
+fixtures are GeoParquet 1.1 with a plain WKB `BYTE_ARRAY` column.
+
 - `refinement.parquet`: producer output with bbox PageIndexes. The final two
   levels share a row-group boundary and use different LoDs. Overview integers
   use `DELTA_BINARY_PACKED` with ZSTD compression.

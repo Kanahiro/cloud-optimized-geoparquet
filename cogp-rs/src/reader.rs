@@ -445,7 +445,10 @@ fn parse_geo_kv(metadata: &Arc<ParquetMetaData>) -> Result<(GeoMeta, LodMeta)> {
         .find(|kv| kv.key == GEO_METADATA_KEY)
         .and_then(|kv| kv.value.as_deref())
         .ok_or_else(|| anyhow!("missing `geo` key-value metadata (not a GeoParquet file)"))?;
-    let geo_meta: GeoMeta = serde_json::from_str(geo_str)
+    let geo: serde_json::Value = serde_json::from_str(geo_str)
+        .map_err(|e| anyhow!("`geo` metadata is not valid JSON: {e}"))?;
+    crate::meta::ensure_planar_geometry(metadata.file_metadata().schema_descr(), &geo)?;
+    let geo_meta: GeoMeta = serde_json::from_value(geo)
         .map_err(|e| anyhow!("`geo` metadata is not valid JSON: {e}"))?;
     let lod_meta = geo_meta
         .lod

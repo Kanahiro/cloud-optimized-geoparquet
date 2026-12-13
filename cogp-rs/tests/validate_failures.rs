@@ -166,6 +166,23 @@ fn validate_happy_path_accepts_well_formed_file() {
 }
 
 #[test]
+fn validate_requires_native_geometry_type_for_geoparquet_2() {
+    let tmp = TempDir::new("native-type");
+    let p = tmp.path().join("plain.parquet");
+    let lod = LodMeta {
+        overviews: None,
+        levels: vec![Level {
+            row_group_end: 0,
+            resolution: 1.0,
+        }],
+    };
+    let mut geo = standard_geo();
+    geo.version = "2.0.0".into();
+    write_file(&p, 1, kv(Some(geo), Some(lod)));
+    assert_validate_fails(&p, "must be a Parquet GEOMETRY column");
+}
+
+#[test]
 fn validate_rejects_missing_geo() {
     let tmp = TempDir::new("missing-geo");
     let p = tmp.path().join("bad.parquet");

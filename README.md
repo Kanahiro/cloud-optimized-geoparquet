@@ -69,7 +69,7 @@ from JavaScript.
 
 ### 1. Convert your data to COGP
 
-`cogp convert` takes GeoParquet 1.x with WKB geometries. Convert any
+`cogp convert` takes GeoParquet 1.x or 2.0. Convert any
 GDAL-readable source (Shapefile, GeoJSON, GeoPackage, ...) to GeoParquet with
 the `gdal` command (GDAL 3.11 or later), which writes a bbox covering by
 default. `toMvt` in the JavaScript reader assumes longitude/latitude, so use
@@ -84,6 +84,9 @@ gdal vector convert my-data.shp my-data.parquet
 cogp convert my-data.parquet my-data.cogp.parquet
 cogp validate my-data.cogp.parquet
 ```
+
+The output is GeoParquet 2.0. Add `--geoparquet-version 1.1` for readers that
+do not support native Parquet geometry columns.
 
 The defaults target a Web Mercator z0–z17 pyramid of 512-pixel tiles, as in
 MapLibre GL JS and deck.gl. See the
@@ -171,9 +174,16 @@ orders features as follows; these are implementation choices, not format
 requirements. See the [CLI reference](./cogp-rs/README.md#convert) for options
 and defaults.
 
-The writer outputs GeoParquet 1.1, the most widely supported version. Its
-spatial pruning relies on the statistics of the 1.1 bbox covering columns,
-including their Page Indexes.
+The writer outputs GeoParquet 2.0 by default, whatever the input's version:
+geometry is a native Parquet `GEOMETRY` column with geospatial statistics for
+each Row Group. The converter and readers require planar edges and reject
+Parquet `GEOGRAPHY` columns and non-planar GeoParquet `edges`. Columns in a
+GeoParquet 1.1 GeoArrow encoding are converted to WKB, the only encoding 2.0
+allows. Pass
+`--geoparquet-version 1.1` for plain WKB `BYTE_ARRAY` columns, which readers
+without native geometry support can still read. In both versions spatial
+pruning relies on the statistics of a bbox covering column, including its Page
+Index: Parquet has no page-level geospatial statistics.
 
 1. **Assign each feature to the coarsest level where it is visible.** Each level
    has a rendering resolution. Lines and polygons enter once their bbox is large

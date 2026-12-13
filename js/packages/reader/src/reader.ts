@@ -57,7 +57,6 @@ interface FullFileMetadata extends OverviewFileMetadata {
 // Keep WKB as bytes; `read()` parses the primary column into its GeometryColumn.
 const GEOMETRY_PARSERS = {
   geometryFromBytes: (bytes: Uint8Array) => bytes,
-  geographyFromBytes: (bytes: Uint8Array) => bytes,
 };
 
 interface ColumnChunk {
@@ -228,6 +227,8 @@ export class CogpReader {
     this.pageIndexCache = new PageIndexCache(file as AsyncBufferLike, metadata as never, pageIndexCache);
     this.file = cachedRangeBuffer(file as AsyncBufferLike, rangeCache);
     const geo = extractGeoMeta(metadata.key_value_metadata, metadata.row_groups.length);
+    const geography = metadata.schema.find(column => column.logical_type?.type === 'GEOGRAPHY');
+    if (geography) throw new Error(`Parquet GEOGRAPHY is unsupported (column \`${geography.name}\`)`);
     this.geo = geo;
     this.compressors = { ...defaultCompressors, ...compressors };
     this.overviews = supportedOverviews(geo.lod.overviews);

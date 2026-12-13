@@ -84,22 +84,81 @@ impl Bbox {
     }
 }
 
-/// Decode ISO dimensional type offsets independently of EWKB flag bits.
-pub(crate) fn wkb_dimensions(raw_type: u32) -> usize {
+fn wkb_axes(raw_type: u32) -> (bool, bool) {
     let iso = (raw_type & 0x1fff_ffff) / 1000;
     let z = raw_type & 0x8000_0000 != 0 || matches!(iso, 1 | 3);
     let m = raw_type & 0x4000_0000 != 0 || matches!(iso, 2 | 3);
+    (z, m)
+}
+
+/// Decode ISO dimensional type offsets independently of EWKB flag bits.
+pub(crate) fn wkb_dimensions(raw_type: u32) -> usize {
+    let (z, m) = wkb_axes(raw_type);
     2 + usize::from(z) + usize::from(m)
 }
 
 /// Compute a 2D bounding box and topological kind from a WKB byte slice.
-/// Supports standard WKB (and ignores Z/M coordinates if present).
 pub fn bbox_from_wkb(bytes: &[u8]) -> Result<(Bbox, GeomKind)> {
+    bounds_from_wkb(bytes).map(|(bounds, kind)| (bounds.xy, kind))
+}
+
+/// Coordinate ranges are independent so XYM is never interpreted as XYZ.
+pub(crate) struct Bounds {
+    pub xy: Bbox,
+    pub z: Option<[f64; 2]>,
+    m: Option<[f64; 2]>,
+}
+
+impl Bounds {
+    pub fn from_xy(xy: Bbox) -> Self {
+        Self {
+            xy,
+            z: None,
+            m: None,
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.xy.merge(&other.xy);
+        merge_range(&mut self.z, other.z);
+        merge_range(&mut self.m, other.m);
+    }
+
+    pub fn geoparquet_bbox(&self) -> Option<Vec<f64>> {
+        if self.xy.is_empty() {
+            return None;
+        }
+        let Bbox {
+            xmin,
+            ymin,
+            xmax,
+            ymax,
+        } = self.xy;
+        Some(match (self.z, self.m) {
+            (Some([zmin, zmax]), Some([mmin, mmax])) => {
+                vec![xmin, ymin, zmin, mmin, xmax, ymax, zmax, mmax]
+            }
+            (Some([zmin, zmax]), None) => vec![xmin, ymin, zmin, xmax, ymax, zmax],
+            (None, _) => vec![xmin, ymin, xmax, ymax],
+        })
+    }
+}
+
+fn merge_range(range: &mut Option<[f64; 2]>, other: Option<[f64; 2]>) {
+    if let Some([min, max]) = other {
+        *range = Some(match *range {
+            Some([lo, hi]) => [lo.min(min), hi.max(max)],
+            None => [min, max],
+        });
+    }
+}
+
+pub(crate) fn bounds_from_wkb(bytes: &[u8]) -> Result<(Bounds, GeomKind)> {
     let mut cur = Cursor::new(bytes);
-    let mut bbox = Bbox::empty();
+    let mut bounds = Bounds::from_xy(Bbox::empty());
     let mut kind = GeomKind::Point;
-    read_geom(&mut cur, &mut bbox, &mut kind, 0)?;
-    Ok((bbox, kind))
+    read_geom(&mut cur, &mut bounds, &mut kind, 0)?;
+    Ok((bounds, kind))
 }
 
 /// Cheap kind-only inspection: for non-collection geometries this reads only
@@ -127,7 +186,7 @@ pub fn kind_from_wkb(bytes: &[u8]) -> Result<GeomKind> {
 
 fn read_geom<R: Read>(
     cur: &mut R,
-    bbox: &mut Bbox,
+    bounds: &mut Bounds,
     kind: &mut GeomKind,
     depth: usize,
 ) -> Result<()> {
@@ -153,7 +212,7 @@ fn read_geom<R: Read>(
         }
     }
 
-    let extra_per_pt = wkb_dimensions(raw_type) - 2;
+    let axes = wkb_axes(raw_type);
 
     let local_kind = match geom_type {
         1 | 4 => Some(GeomKind::Point),
@@ -167,13 +226,13 @@ fn read_geom<R: Read>(
     }
 
     match geom_type {
-        1 => read_point(cur, order, extra_per_pt, bbox)?,
-        2 => read_linestring(cur, order, extra_per_pt, bbox)?,
-        3 => read_polygon(cur, order, extra_per_pt, bbox)?,
+        1 => read_point(cur, order, axes, bounds)?,
+        2 => read_linestring(cur, order, axes, bounds)?,
+        3 => read_polygon(cur, order, axes, bounds)?,
         4..=7 => {
             let n = read_u32(cur, order)?;
             for _ in 0..n {
-                read_geom(cur, bbox, kind, depth + 1)?;
+                read_geom(cur, bounds, kind, depth + 1)?;
             }
         }
         t => bail!("unsupported WKB geometry type: {t}"),
@@ -189,42 +248,49 @@ fn read_u32<R: Read>(cur: &mut R, order: u8) -> Result<u32> {
     })
 }
 
-fn read_point<R: Read>(cur: &mut R, order: u8, extra: usize, bbox: &mut Bbox) -> Result<()> {
-    let (x, y) = match order {
-        0 => (cur.read_f64::<BigEndian>()?, cur.read_f64::<BigEndian>()?),
-        1 => (
-            cur.read_f64::<LittleEndian>()?,
-            cur.read_f64::<LittleEndian>()?,
-        ),
+fn read_point<R: Read>(
+    cur: &mut R,
+    order: u8,
+    axes: (bool, bool),
+    bounds: &mut Bounds,
+) -> Result<()> {
+    let mut read = || match order {
+        0 => cur.read_f64::<BigEndian>(),
+        1 => cur.read_f64::<LittleEndian>(),
         _ => unreachable!(),
     };
-    for _ in 0..extra {
-        match order {
-            0 => {
-                cur.read_f64::<BigEndian>()?;
-            }
-            1 => {
-                cur.read_f64::<LittleEndian>()?;
-            }
-            _ => unreachable!(),
+    bounds.xy.add(read()?, read()?);
+    for (present, range) in [(axes.0, &mut bounds.z), (axes.1, &mut bounds.m)] {
+        if present {
+            let value = read()?;
+            merge_range(range, value.is_finite().then_some([value, value]));
         }
     }
-    bbox.add(x, y);
     Ok(())
 }
 
-fn read_linestring<R: Read>(cur: &mut R, order: u8, extra: usize, bbox: &mut Bbox) -> Result<()> {
+fn read_linestring<R: Read>(
+    cur: &mut R,
+    order: u8,
+    axes: (bool, bool),
+    bounds: &mut Bounds,
+) -> Result<()> {
     let n = read_u32(cur, order)?;
     for _ in 0..n {
-        read_point(cur, order, extra, bbox)?;
+        read_point(cur, order, axes, bounds)?;
     }
     Ok(())
 }
 
-fn read_polygon<R: Read>(cur: &mut R, order: u8, extra: usize, bbox: &mut Bbox) -> Result<()> {
+fn read_polygon<R: Read>(
+    cur: &mut R,
+    order: u8,
+    axes: (bool, bool),
+    bounds: &mut Bounds,
+) -> Result<()> {
     let nrings = read_u32(cur, order)?;
     for _ in 0..nrings {
-        read_linestring(cur, order, extra, bbox)?;
+        read_linestring(cur, order, axes, bounds)?;
     }
     Ok(())
 }
@@ -292,6 +358,26 @@ mod tests {
         let (b, k) = bbox_from_wkb(&point_le(10.0, 20.0)).unwrap();
         bbox_close(b, 10.0, 20.0, 10.0, 20.0);
         assert_eq!(k, GeomKind::Point);
+    }
+
+    #[test]
+    fn bbox_distinguishes_iso_and_ewkb_z_from_measures() {
+        for (type_code, extra, expected) in [
+            (2001, vec![120.0], vec![1.0, 2.0, 1.0, 2.0]),
+            (0x8000_0001, vec![7.0], vec![1.0, 2.0, 7.0, 1.0, 2.0, 7.0]),
+            (
+                3001,
+                vec![7.0, 120.0],
+                vec![1.0, 2.0, 7.0, 120.0, 1.0, 2.0, 7.0, 120.0],
+            ),
+        ] {
+            let mut bytes = Wkb::new(type_code).xy(1.0, 2.0);
+            for ordinate in extra {
+                bytes = bytes.f64v(ordinate);
+            }
+            let (bounds, _) = bounds_from_wkb(&bytes.done()).unwrap();
+            assert_eq!(bounds.geoparquet_bbox(), Some(expected));
+        }
     }
 
     #[test]
