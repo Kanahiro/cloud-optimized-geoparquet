@@ -200,14 +200,16 @@ test('dotted struct projection reads only selected physical children', async () 
     maxRows: 3,
   });
   assert.deepEqual(Object.keys(batch.columns), ['id', 'nested.score']);
-  assert.deepEqual([...batch.columns['nested.score']], [5, 7.75, 8]);
+  // Expected values follow from the ID, so the producer's row order is free to change.
+  assert.equal(batch.length, 3);
+  assert.deepEqual([...batch.columns['nested.score']], [...batch.columns.id].map(id => id % 3 === 0 ? null : id * 0.25));
   assert.ok(batch.geometry);
   for (const [start, end] of unused) {
     assert.ok(requests.every(([a, b]) => b <= start || a >= end), 'unselected struct child was fetched');
   }
 
   const row = await readRecord(reader, 0, { columns: ['nested.score'] });
-  assert.deepEqual(row, { 'nested.score': 5 });
+  assert.deepEqual(row, { 'nested.score': batch.columns['nested.score'][0] });
   await assert.rejects(reader.read({ columns: ['nested.missing'] }), /parquet column not found/);
   await assert.rejects(reader.read({ columns: ['nested.score.child'] }), /non-struct field/);
 });
@@ -215,12 +217,14 @@ test('dotted struct projection reads only selected physical children', async () 
 test('list indices select decoded elements, including null and out-of-range values', async () => {
   const { reader } = await openFixture('attribute-encodings');
   const batch = await reader.read({ columns: ['id', 'values[0]', 'values[1]', 'values[99]'], maxRows: 3 });
-  assert.deepEqual([...batch.columns['values[0]']], [20.5, 31.5, 32.5]);
+  const first = id => id % 3 === 0 ? null : id + 0.5;
+  assert.deepEqual([...batch.columns['values[0]']], [...batch.columns.id].map(first));
   assert.deepEqual([...batch.columns['values[1]']], [null, null, null]);
   assert.deepEqual([...batch.columns['values[99]']], [null, null, null]);
-  assert.deepEqual(await readRecord(reader, 0, { columns: ['values[0]'] }), { 'values[0]': 20.5 });
+  assert.deepEqual(await readRecord(reader, 0, { columns: ['values[0]'] }), { 'values[0]': batch.columns['values[0]'][0] });
   const all = await reader.read({ columns: ['id', 'values[0]'] });
-  assert.equal(all.columns['values[0]'][[...all.columns.id].indexOf(9)], null);
+  assert.equal(all.length, 40);
+  assert.deepEqual([...all.columns['values[0]']], [...all.columns.id].map(first));
   await assert.rejects(reader.read({ columns: ['nested.score[1]'] }), /not a list/);
 });
 
