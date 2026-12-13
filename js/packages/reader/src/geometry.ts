@@ -277,6 +277,163 @@ export function appendGeoArrowLeaves(builder: GeometryBuilder, type: GeometryTyp
   }
 }
 
+/** Reads the events of one row from a leaf, following it across pages. */
+class LeafCursor {
+  private leaf!: LevelLeaf;
+  private first = 0;
+  private pageIndex = 0;
+  private page!: LevelLeaf['pages'][number];
+  private value = 0;
+  /** Events and values the row has in the leaf. */
+  events = 0;
+  values = 0;
+  /** Levels of the event last passed to `at`; -1 means fully defined. */
+  definition = 0;
+  repetition = 0;
+
+  seek(leaf: LevelLeaf, row: number): void {
+    const r = row - leaf.rowStart;
+    this.leaf = leaf;
+    this.first = leaf.rowOffsets[r]!;
+    this.events = leaf.rowOffsets[r + 1]! - this.first;
+    this.values = leaf.valueOffsets[r + 1]! - leaf.valueOffsets[r]!;
+    this.pageIndex = pageAt(leaf, this.first);
+    this.page = leaf.pages[this.pageIndex]!;
+    this.value = this.page ? leaf.valueOffsets[r]! - this.page.valueStart : 0;
+  }
+
+  /** Move to the page of `event`, which must not precede the last one. */
+  advance(event: number): void {
+    // A row can continue on the next page; its values restart at index 0.
+    if (this.first + event >= this.page.eventEnd) { this.page = this.leaf.pages[++this.pageIndex]!; this.value = 0; }
+  }
+
+  at(event: number): void {
+    this.advance(event);
+    const index = this.first + event - this.page.eventStart;
+    const definitions = this.page.definitionLevels;
+    this.definition = definitions.length ? definitions[index]! : -1;
+    this.repetition = event === 0 ? 0 : this.page.repetitionLevels[index]!;
+  }
+
+  take(): number {
+    return this.page.values[this.value++] as number;
+  }
+}
+
+/** One LoD of a `progressive_geoarrow` chain as hyparquet column leaves. */
+export interface ProgressiveLeaves {
+  gap: LevelLeaf;
+  x: LevelLeaf;
+  y: LevelLeaf;
+  maxDefinitionLevel: number;
+}
+
+// Module-scope scratch for `appendProgressiveLeaves`, which runs once per row:
+// the row's vertices, the vertex count of each part, the part count of each
+// polygon, and the same for the LoD being merged.
+let rowX = new Int32Array(256), rowY = new Int32Array(256);
+let nextX = new Int32Array(256), nextY = new Int32Array(256);
+let partSizes: number[] = [], polygonParts: number[] = [];
+let nextPartSizes: number[] = [], nextPolygonParts: number[] = [];
+const gapCursor = new LeafCursor(), xCursor = new LeafCursor(), yCursor = new LeafCursor();
+
+/**
+ * Append one `progressive_geoarrow` row: decode `chain`, ordered from the LoD
+ * without a base to the wanted one, by inserting the vertices each LoD adds
+ * into the geometry of the one before. `depth` is 3 for MultiPolygon and 2
+ * for MultiLineString. Rings are closed on output. A LoD that is null for the
+ * row, or absent from `chain`, contributes nothing.
+ */
+export function appendProgressiveLeaves(builder: GeometryBuilder, type: GeometryType, depth: number,
+  chain: readonly (ProgressiveLeaves | undefined)[], row: number): void {
+  let count = 0;
+  partSizes.length = 0;
+  polygonParts.length = 0;
+  for (const lod of chain) {
+    if (!lod) continue;
+    const full = lod.maxDefinitionLevel;
+    gapCursor.seek(lod.gap, row); xCursor.seek(lod.x, row); yCursor.seek(lod.y, row);
+    const events = gapCursor.events;
+    if (!events || events !== xCursor.events || events !== yCursor.events
+      || gapCursor.values !== xCursor.values || gapCursor.values !== yCursor.values) {
+      throw new Error('progressive_geoarrow overview has mismatched leaves');
+    }
+    gapCursor.at(0);
+    // Null past the LoD's boundary, or an empty list: nothing to add.
+    if (events === 1 && gapCursor.definition !== -1 && gapCursor.definition <= full - depth) continue;
+    const capacity = count + gapCursor.values;
+    if (capacity > nextX.length) {
+      nextX = new Int32Array(Math.max(capacity, nextX.length * 2));
+      nextY = new Int32Array(nextX.length);
+    }
+    nextPartSizes.length = 0;
+    nextPolygonParts.length = 0;
+    // `source` walks the row's existing vertices; `left` of them remain in
+    // the part being merged.
+    let source = 0, left = 0, out = 0, partStart = 0, oldPart = 0;
+    let polygon = -1, partInPolygon = 0, px = 0, py = 0;
+    const finishPart = () => {
+      for (; left > 0; left--) { px = nextX[out] = rowX[source]!; py = nextY[out++] = rowY[source++]!; }
+      nextPartSizes.push(out - partStart);
+      partStart = out;
+    };
+    for (let e = 0; e < events; e++) {
+      gapCursor.at(e);
+      const definition = gapCursor.definition === -1 ? full : gapCursor.definition;
+      const repetition = gapCursor.repetition;
+      if (definition < full - 1) throw new Error('progressive_geoarrow overview has an empty polygon');
+      if (e === 0 || repetition < depth) {
+        if (e !== 0) finishPart();
+        if (e === 0 || repetition < depth - 1) {
+          if (polygon >= 0 && partInPolygon < (polygonParts[polygon] ?? 0)) {
+            throw new Error('progressive_geoarrow overview drops a part');
+          }
+          polygon++;
+          partInPolygon = 0;
+          nextPolygonParts.push(0);
+        }
+        left = partInPolygon++ < (polygonParts[polygon] ?? 0) ? partSizes[oldPart++]! : 0;
+        nextPolygonParts[polygon]!++;
+        if (definition !== full && left === 0) throw new Error('progressive_geoarrow overview has an empty part');
+      }
+      if (definition !== full) continue;
+      const gap = gapCursor.take();
+      if (gap < 0 || gap > left) throw new Error('progressive_geoarrow overview gap exceeds the existing vertices');
+      left -= gap;
+      for (let i = 0; i < gap; i++) { px = nextX[out] = rowX[source]!; py = nextY[out++] = rowY[source++]!; }
+      xCursor.advance(e); yCursor.advance(e);
+      px = nextX[out] = px + xCursor.take();
+      py = nextY[out++] = py + yCursor.take();
+    }
+    finishPart();
+    if (polygon + 1 < polygonParts.length || partInPolygon < (polygonParts[polygon] ?? 0)) {
+      throw new Error('progressive_geoarrow overview drops a part');
+    }
+    count = out;
+    [rowX, nextX, rowY, nextY] = [nextX, rowX, nextY, rowY];
+    [partSizes, nextPartSizes, polygonParts, nextPolygonParts] = [nextPartSizes, partSizes, nextPolygonParts, polygonParts];
+  }
+
+  builder.startRow(type);
+  const closed = depth === 3;
+  builder.reserve(count + (closed ? partSizes.length : 0));
+  const bx = builder.x, by = builder.y;
+  let part = 0, vertex = 0;
+  for (const parts of polygonParts) {
+    builder.startPolygon();
+    for (const end = part + parts; part < end; part++) {
+      builder.startRing();
+      const first = builder.coords;
+      for (const stop = vertex + partSizes[part]!; vertex < stop; vertex++) {
+        bx[builder.coords] = rowX[vertex]!;
+        by[builder.coords++] = rowY[vertex]!;
+      }
+      if (closed) { bx[builder.coords] = bx[first]!; by[builder.coords++] = by[first]!; }
+    }
+  }
+}
+
 /** Definition level of `event`; pages without levels are fully defined. */
 function definitionLevel(leaf: LevelLeaf, event: number): number | undefined {
   const page = leaf.pages[pageAt(leaf, event)];

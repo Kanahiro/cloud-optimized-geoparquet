@@ -68,6 +68,7 @@ The following encoding identifiers have definitions:
 | Identifier | Definition |
 | --- | --- |
 | `quantized_geoarrow` | [Quantized GeoArrow](encodings/quantized-geoarrow.md): nested geometry lists with int32 XY coordinates. |
+| `progressive_geoarrow` | [Progressive GeoArrow](encodings/progressive-geoarrow.md): each LoD stores the int32 XY vertices it adds to the LoD it refines. |
 
 Their physical schemas and coordinate transforms are specific to each encoding,
 not requirements for other encodings. Every additional encoding identifier MUST

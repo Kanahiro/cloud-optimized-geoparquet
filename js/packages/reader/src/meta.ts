@@ -11,11 +11,13 @@ export interface OverviewLodBase {
   [field: string]: unknown;
 }
 
-/** A `quantized_geoarrow` LoD. */
+/** A `quantized_geoarrow` or `progressive_geoarrow` LoD. */
 export interface OverviewLod extends OverviewLodBase {
   geometry_type: 'LineString' | 'MultiLineString' | 'Polygon' | 'MultiPolygon';
   scale: [number, number];
   offset: [number, number];
+  /** `progressive_geoarrow`: the LoD this one refines. */
+  base?: string;
 }
 
 export interface OverviewsMetadata {
@@ -25,13 +27,26 @@ export interface OverviewsMetadata {
 }
 
 export interface SupportedOverviewsMetadata extends OverviewsMetadata {
-  encoding: 'quantized_geoarrow';
+  encoding: 'quantized_geoarrow' | 'progressive_geoarrow';
   lods: Record<string, OverviewLod>;
 }
 
 /** Identify encodings this reader can decode; parseLodMeta validates their fields. */
 export function supportedOverviews(value: OverviewsMetadata | undefined): SupportedOverviewsMetadata | undefined {
-  return value?.encoding === 'quantized_geoarrow' ? value as SupportedOverviewsMetadata : undefined;
+  return value?.encoding === 'quantized_geoarrow' || value?.encoding === 'progressive_geoarrow'
+    ? value as SupportedOverviewsMetadata : undefined;
+}
+
+/**
+ * The LoDs to decode for `lod`, in order: the `progressive_geoarrow` chain
+ * that `base` leads through, coarsest first, or `lod` alone.
+ */
+export function lodChain(overviews: SupportedOverviewsMetadata, lod: string): string[] {
+  const chain = [lod];
+  for (let base = overviews.lods[lod]?.base; base !== undefined; base = overviews.lods[base]?.base) {
+    chain.unshift(base);
+  }
+  return chain;
 }
 
 /** The `geo.lod` object: feature-selection levels plus optional overviews. */
@@ -107,10 +122,24 @@ export function parseLodMeta(json: string, numRowGroups?: number): LodMeta {
     for (const [lod, metadata] of lodEntries) {
       if (!lod) throw new Error('geo.lod: invalid overview LoD name');
       const geometryType = metadata?.geometry_type;
-      if (parsed.overviews.encoding === 'quantized_geoarrow'
+      const progressive = parsed.overviews.encoding === 'progressive_geoarrow';
+      if (supportedOverviews(parsed.overviews)
         && (typeof geometryType !== 'string'
-          || !['LineString', 'MultiLineString', 'Polygon', 'MultiPolygon'].includes(geometryType))) {
+          || !(progressive ? ['MultiLineString', 'MultiPolygon']
+            : ['LineString', 'MultiLineString', 'Polygon', 'MultiPolygon']).includes(geometryType))) {
         throw new Error(`geo.lod: invalid geometry_type for overview ${lod}`);
+      }
+      if (progressive) {
+        // A chain shares one grid, and ends: no LoD refines itself.
+        let base: OverviewLodBase | undefined = metadata;
+        for (let steps = 0; base?.base !== undefined; steps++) {
+          base = typeof base.base === 'string' ? parsed.overviews.lods[base.base] : undefined;
+          if (!base || steps === lodEntries.length) throw new Error(`geo.lod: invalid base for overview ${lod}`);
+          if (JSON.stringify([base.geometry_type, base.scale, base.offset])
+            !== JSON.stringify([geometryType, metadata.scale, metadata.offset])) {
+            throw new Error(`geo.lod: overview ${lod} must share its base's geometry_type, scale and offset`);
+          }
+        }
       }
       if (!Array.isArray(metadata?.level_indices) || metadata.level_indices.length === 0) {
         throw new Error(`geo.lod: overview ${lod} level_indices must be a non-empty array`);

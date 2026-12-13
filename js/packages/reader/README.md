@@ -34,7 +34,7 @@ const features = toGeoJSON(batch);
 | `bbox` | Keep rows whose bounding boxes intersect `[west, south, east, north]`. This is a bounding-box filter, not an exact geometry test. |
 | `maxLevel` | Include levels through this index. Omit it to read all levels. |
 | `columns` | Read only the named columns. Omit it to read the primary geometry and all ordinary attributes. |
-| `useOverview` | Use a supported rendering overview. Falls back to primary geometry when the file has no overview; rejects an unsupported overview encoding. |
+| `useOverview` | Use a supported rendering overview (`quantized_geoarrow`, or `progressive_geoarrow`, whose chain of LoDs up to the level is read and merged). Falls back to primary geometry when the file has no overview; rejects an unsupported overview encoding. |
 | `maxRows` | Keep the first matching rows in source order. A limit can omit later spatial matches. |
 | `signal` | Cancel a read with an `AbortSignal`. |
 

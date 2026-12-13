@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { extractGeoMeta, lodForLevel, parseLodMeta } from '../dist/meta.js';
+import { extractGeoMeta, lodChain, lodForLevel, parseLodMeta } from '../dist/meta.js';
 import { selectLevelByResolution } from '../dist/level.js';
 
 function document(overrides = {}) {
@@ -145,6 +145,30 @@ test('quantized_geoarrow requires an explicit column and supported per-LoD geome
   assert.throws(() => parseLodMeta(JSON.stringify(missingType)), /geometry_type/);
   metadata.overviews.lods.l0.geometry_type = 'Point';
   assert.throws(() => parseLodMeta(JSON.stringify(metadata)), /geometry_type/);
+});
+
+test('progressive_geoarrow bases form chains on one grid', () => {
+  const chained = (edit = () => {}) => {
+    const parsed = JSON.parse(document());
+    parsed.overviews.encoding = 'progressive_geoarrow';
+    for (const lod of Object.values(parsed.overviews.lods)) Object.assign(lod, { geometry_type: 'MultiPolygon', scale: [1, 1] });
+    parsed.overviews.lods.l1.base = 'l0';
+    edit(parsed.overviews.lods);
+    return JSON.stringify(parsed);
+  };
+  const overviews = parseLodMeta(chained()).overviews;
+  assert.deepEqual(lodChain(overviews, 'l1'), ['l0', 'l1']);
+  assert.deepEqual(lodChain(overviews, 'l0'), ['l0']);
+  for (const edit of [
+    lods => { lods.l0.base = 'l1'; },
+    lods => { lods.l1.base = 'l1'; },
+    lods => { lods.l1.base = 'missing'; },
+    lods => { lods.l1.base = 0; },
+    lods => { lods.l1.scale = [2, 2]; },
+    lods => { lods.l0.geometry_type = 'Polygon'; },
+  ]) {
+    assert.throws(() => parseLodMeta(chained(edit)), /base|geometry_type/);
+  }
 });
 
 test('column is required and must be a nonempty string', () => {

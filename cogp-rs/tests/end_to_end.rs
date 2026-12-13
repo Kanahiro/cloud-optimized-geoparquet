@@ -181,6 +181,7 @@ fn convert_args(input: &std::path::Path, output: &std::path::Path) -> ConvertArg
         webmerc_maxzoom: 5,
         row_group_size: 8,
         zstd_level: 9,
+        overview_encoding: cogp::convert::OverviewEncoding::Quantized,
         page_row_count: 2,
         page_size_limit: 256 * 1024,
         point_thinning_factor: 4.0,
@@ -1410,10 +1411,6 @@ fn cli_rejects_retired_options() {
 }
 
 fn write_line_input(path: &std::path::Path, lines: &[Vec<(f64, f64)>]) {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int32, false),
-        Field::new("geometry", DataType::Binary, false),
-    ]));
     let geometries: Vec<Vec<u8>> = lines
         .iter()
         .map(|points| {
@@ -1427,10 +1424,19 @@ fn write_line_input(path: &std::path::Path, lines: &[Vec<(f64, f64)>]) {
             bytes
         })
         .collect();
+    write_wkb_input(path, "LineString", &geometries);
+}
+
+/// A minimal GeoParquet input of an `id` and WKB geometries of one type.
+fn write_wkb_input(path: &std::path::Path, geometry_type: &str, geometries: &[Vec<u8>]) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("geometry", DataType::Binary, false),
+    ]));
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![
-            Arc::new(Int32Array::from_iter_values(0..lines.len() as i32)),
+            Arc::new(Int32Array::from_iter_values(0..geometries.len() as i32)),
             Arc::new(BinaryArray::from_iter_values(geometries.iter())),
         ],
     )
@@ -1442,7 +1448,7 @@ fn write_line_input(path: &std::path::Path, lines: &[Vec<(f64, f64)>]) {
         value: Some(
             serde_json::json!({
                 "version": "1.1.0", "primary_column": "geometry",
-                "columns": {"geometry": {"encoding": "WKB", "geometry_types": ["LineString"]}}
+                "columns": {"geometry": {"encoding": "WKB", "geometry_types": [geometry_type]}}
             })
             .to_string(),
         ),
@@ -1664,6 +1670,118 @@ fn lower_tolerance_retains_line_detail_at_the_same_resolution() {
 
 // Preserve row-group boundaries and data while varying only the contract under
 // test. This also supplies a bbox-without-ColumnIndex interoperability fixture.
+/// A star-shaped ring around `(x, y)` whose outline has detail at two scales.
+fn wavy_ring(x: f64, y: f64, radius: f64) -> Vec<(f64, f64)> {
+    let mut ring: Vec<(f64, f64)> = (0..360)
+        .map(|step| {
+            let angle = f64::from(step).to_radians();
+            let r = radius * (1.0 + 0.1 * (angle * 9.0).sin() + 0.01 * (angle * 61.0).sin());
+            ((x + r * angle.cos()).round(), (y + r * angle.sin()).round())
+        })
+        .collect();
+    ring.push(ring[0]);
+    ring
+}
+
+#[test]
+fn progressive_overviews_store_each_vertex_once() {
+    let tmp = TempDir::new("progressive");
+    let input = tmp.path().join("input.parquet");
+    let output = tmp.path().join("progressive-geoarrow.parquet");
+    // ID 0 has a hole that is too small for the coarsest level; ID 1 enters
+    // at resolution 16 and ID 2 at resolution 1.
+    let mut holed = wkb::polygon(&wavy_ring(0., 0., 1000.));
+    holed[5] = 2;
+    holed.extend(&wkb::polygon(&wavy_ring(0., 0., 30.))[9..]);
+    let geometries = [
+        holed,
+        wkb::polygon(&wavy_ring(3000., 0., 40.)),
+        wkb::polygon(&[
+            (0., 3000.),
+            (8., 3000.),
+            (8., 3008.),
+            (0., 3008.),
+            (0., 3000.),
+        ]),
+    ];
+    write_wkb_input(&input, "Polygon", &geometries);
+    let mut args = convert_args(&input, &output);
+    args.resolution = vec![64.0, 16.0, 4.0, 1.0];
+    args.overview_encoding = cogp::convert::OverviewEncoding::Progressive;
+    cogp::convert::run(args).unwrap();
+    let report = cogp::validate::check(&output).unwrap();
+    assert!(
+        report.is_valid() && report.overviews_validated,
+        "{:?}",
+        report.errors
+    );
+
+    let reader = Reader::open(&output).unwrap();
+    let ends: Vec<i64> = reader.levels().iter().map(|l| l.row_group_end).collect();
+    assert_eq!(ends, [0, 1, 1, 2]);
+    let overviews = reader.lod_meta().overviews.as_ref().unwrap();
+    assert_eq!(overviews.encoding, "progressive_geoarrow");
+    let chain: Vec<_> = overviews
+        .lods
+        .iter()
+        .map(|(name, lod)| {
+            let grid = lod.quantization().unwrap();
+            assert_eq!(
+                (grid.geometry_type.as_str(), grid.scale),
+                ("MultiPolygon", [1.0, 1.0])
+            );
+            (name.as_str(), lod.level_indices.clone(), lod.base())
+        })
+        .collect();
+    assert_eq!(
+        chain,
+        [
+            ("l0", vec![0], None),
+            ("l1", vec![1], Some("l0")),
+            ("l2", vec![2], Some("l1")),
+            ("l3", vec![3], Some("l2")),
+        ]
+    );
+
+    // Vertices each LoD adds, per row group, from the footer alone.
+    let metadata = reader.parquet_metadata();
+    let added: Vec<Vec<i64>> = (0..4)
+        .map(|lod| {
+            metadata
+                .row_groups()
+                .iter()
+                .map(|group| {
+                    let x = group.columns().iter().find(|column| {
+                        let path = column.column_path().parts();
+                        path.get(1) == Some(&format!("l{lod}")) && path.last().unwrap() == "x"
+                    });
+                    let x = x.unwrap();
+                    x.num_values() - x.statistics().unwrap().null_count_opt().unwrap() as i64
+                })
+                .collect()
+        })
+        .collect();
+    // Row group 0 holds ID 0, refined by every LoD; the hole arrives with l1.
+    assert!(added.iter().all(|lod| lod[0] > 0), "{added:?}");
+    assert!(added[0][0] < 40 && added[3][0] > 100, "{added:?}");
+    // ID 1 starts at l1, and ID 2, a square, is complete in l3.
+    assert_eq!([added[0][1], added[0][2], added[1][2], added[2][2]], [0; 4]);
+    assert!(
+        added[1][1] > 0 && added[2][1] > 0 && added[3][1] > 0,
+        "{added:?}"
+    );
+    assert_eq!(added[3][2], 4);
+    // No vertex is stored twice: the whole chain is no larger than the source.
+    let total: i64 = added.iter().flatten().sum();
+    assert!(total <= 360 * 3 + 4, "{added:?}");
+
+    if let Some(directory) = std::env::var_os("COGP_TEST_FIXTURE_DIR") {
+        let directory = PathBuf::from(directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::copy(&output, directory.join(output.file_name().unwrap())).unwrap();
+    }
+}
+
 fn rewrite_contract(source: &std::path::Path, output: &std::path::Path, lod: &cogp::meta::LodMeta) {
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
     use parquet::schema::types::ColumnPath;
