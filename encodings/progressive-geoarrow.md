@@ -103,13 +103,17 @@ polygon, part and vertex order, whether that vertex comes from the base or from
 this value. The first vertex of a row is relative to `(0, 0)`. Every decoded
 integer coordinate MUST lie in the signed 32-bit range.
 
+Each difference `d` is stored zigzag-encoded, as the int32 with the bits of
+`(d << 1) ^ (d >> 31)`, so that small differences of either sign have zero
+high bytes. A reader decodes a stored `z` as `(z >>> 1) ^ -(z & 1)`.
+
 ```text
 previous = (0, 0)
 for each part, in polygon and part order:
     base = vertices of this part in the base geometry, or none
     for each (gap, x, y) of the part:
         repeat gap times: previous = next vertex of base; emit previous
-        previous = previous + (x, y); emit previous
+        previous = previous + (unzigzag(x), unzigzag(y)); emit previous
     for each remaining vertex of base: previous = it; emit previous
 ```
 
@@ -151,7 +155,8 @@ them; producers order polygons, and the rings of each polygon, by the LoD that
 introduces them.
 
 The encoding does not prescribe a Parquet value encoding or compression codec.
-The differences in `x` and `y` are small integers of both signs.
+Zigzag-encoded differences are small non-negative integers, which suit
+`BYTE_STREAM_SPLIT` with a general-purpose codec.
 
 ## Reader behavior
 

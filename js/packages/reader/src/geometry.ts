@@ -403,8 +403,9 @@ export function appendProgressiveLeaves(builder: GeometryBuilder, type: Geometry
       left -= gap;
       for (let i = 0; i < gap; i++) { px = nextX[out] = rowX[source]!; py = nextY[out++] = rowY[source++]!; }
       xCursor.advance(e); yCursor.advance(e);
-      px = nextX[out] = px + xCursor.take();
-      py = nextY[out++] = py + yCursor.take();
+      const zx = xCursor.take(), zy = yCursor.take(); // zigzag differences
+      px = nextX[out] = px + ((zx >>> 1) ^ -(zx & 1));
+      py = nextY[out++] = py + ((zy >>> 1) ^ -(zy & 1));
     }
     finishPart();
     if (polygon + 1 < polygonParts.length || partInPolygon < (polygonParts[polygon] ?? 0)) {

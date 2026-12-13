@@ -154,9 +154,10 @@ pub(crate) fn refine_progressive(
                     previous = *point;
                     part.push(*point);
                 }
+                let unzigzag = |z: i32| i64::from(((z as u32) >> 1) as i32 ^ -(z & 1));
                 previous = [
-                    previous[0] + i64::from(xs.value(vertex)),
-                    previous[1] + i64::from(ys.value(vertex)),
+                    previous[0] + unzigzag(xs.value(vertex)),
+                    previous[1] + unzigzag(ys.value(vertex)),
                 ];
                 ensure!(
                     previous.iter().all(|cell| i32::try_from(*cell).is_ok()),

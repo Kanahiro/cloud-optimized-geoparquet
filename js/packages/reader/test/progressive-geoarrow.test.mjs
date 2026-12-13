@@ -16,9 +16,11 @@ function leaf(pages) {
   });
   return { rowStart: 0, rowOffsets: [0, event], valueOffsets: [0, value], pages: indexed };
 }
+const zigzag = n => (n << 1) ^ (n >> 31);
 // One LoD of a row: its vertices as [gap, x, y], with the levels of its events.
 function lod(vertices, definitionLevels, repetitionLevels, maxDefinitionLevel) {
-  const [gap, x, y] = [0, 1, 2].map(i => leaf([[vertices.map(v => v[i]), definitionLevels, repetitionLevels]]));
+  const [gap, x, y] = [0, 1, 2].map(i =>
+    leaf([[vertices.map(v => i ? zigzag(v[i]) : v[i]), definitionLevels, repetitionLevels]]));
   return { gap, x, y, maxDefinitionLevel };
 }
 function decode(type, depth, chain) {
@@ -62,8 +64,8 @@ test('a row continues across the pages of each leaf independently', () => {
   ]);
   const paged = {
     gap: split([1, 2, 0, 0, 0, 0, 0, 0], 1),
-    x: split([5, -10, 4, 2, 0, 14, 5, 0], 4),
-    y: split([-3, 0, -6, 0, 2, -6, 0, 5], 7),
+    x: split([5, -10, 4, 2, 0, 14, 5, 0].map(zigzag), 4),
+    y: split([-3, 0, -6, 0, 2, -6, 0, 5].map(zigzag), 7),
     maxDefinitionLevel: 4,
   };
   assert.deepEqual(decode(6, 3, [triangle, paged, hole]), decode(6, 3, [triangle, refined, hole]));

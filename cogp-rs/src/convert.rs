@@ -2013,10 +2013,13 @@ fn build_progressive_lod(
                         match order {
                             std::cmp::Ordering::Less => gap += 1,
                             std::cmp::Ordering::Equal => {
+                                // Zigzag keeps the high bytes of small differences zero.
                                 let cell = |axis: usize| {
-                                    i32::try_from(point[axis] - before[axis]).map_err(|_| {
-                                        anyhow!("overview coordinate exceeds the signed 32-bit range; use coarser resolutions")
-                                    })
+                                    i32::try_from(point[axis] - before[axis])
+                                        .map(|d| (d << 1) ^ (d >> 31))
+                                        .map_err(|_| {
+                                            anyhow!("overview coordinate exceeds the signed 32-bit range; use coarser resolutions")
+                                        })
                                 };
                                 gaps.push(gap);
                                 xs.push(cell(0)?);
