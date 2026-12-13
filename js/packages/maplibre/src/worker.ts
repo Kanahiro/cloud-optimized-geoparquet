@@ -85,6 +85,11 @@ scope.addEventListener('message', (event: MessageEvent<WorkerRequest>) => {
       }
     } catch (error) {
       const cause = error as Error;
+      // The cached footers no longer describe their files; reopen on the next tile.
+      if (cause.name === 'FileChangedError') {
+        readers.clear();
+        stats.clear();
+      }
       const response: WorkerResponse = {
         id: request.id, ok: false, name: cause.name ?? 'Error', error: cause.message ?? String(error),
       };

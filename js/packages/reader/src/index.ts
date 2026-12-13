@@ -1,4 +1,5 @@
 export { CogpReader } from './reader.js';
+export { FileChangedError } from './http-buffer.js';
 export type {
   BboxInput,
   CogpBatch,

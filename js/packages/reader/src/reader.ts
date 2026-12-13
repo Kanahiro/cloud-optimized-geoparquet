@@ -165,11 +165,11 @@ export class CogpReader {
     // Browser HTTP caches handle many 206 responses poorly. Bypass them and
     // keep reuse in the reader-local caches.
     const source = await abortableAsyncBufferFromUrl(url, opts);
-    // Fetch exactly the 8-byte trailer first, then exactly the declared
-    // metadata. hyparquet's 512 KiB default tail prefetch can otherwise absorb
-    // the final WKB page even when only overviews are rendered.
+    // The buffer already holds the file tail, so the trailer costs no request;
+    // a footer longer than the tail is completed with exactly its missing
+    // bytes. Without a tail, fetch the 8-byte trailer and then the metadata.
     const metadata = (await parquetMetadataAsync(bindAbortSignal(source, opts.signal) as never, {
-      initialFetchSize: 8,
+      initialFetchSize: Math.max(8, source.tailByteLength),
     })) as unknown as FullFileMetadata;
     const file = opts.rangeCoalescing === false ? source : coalescingAsyncBuffer(source);
     return new CogpReader(file, metadata, url, opts.compressors, opts.pageIndexCache, opts.rangeCache);

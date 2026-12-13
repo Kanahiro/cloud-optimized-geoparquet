@@ -55,7 +55,9 @@ const arrow = toGeoArrow(batch, { crs: 'OGC:CRS84' });
 
 The browser host must allow CORS and HTTP range requests.
 
-A reader caches parsed page indexes (64 MiB) and compressed ranges (32 MiB) by default. To change either budget, pass `pageIndexCache` or `rangeCache` to `CogpReader.open()`. Create a new reader if the file changes at the same URL.
+A reader caches parsed page indexes (64 MiB) and compressed ranges (32 MiB) by default. To change either budget, pass `pageIndexCache` or `rangeCache` to `CogpReader.open()`.
+
+`open()` requests the file length and its last 64 KiB together, so a footer that fits in that tail costs one round trip. Create a new reader if the file changes at the same URL: once a response's `ETag` (or `Last-Modified`) differs from the first one seen, reads reject with a `FileChangedError`. Browsers hide `ETag` from cross-origin scripts unless the host lists it in `Access-Control-Expose-Headers`; `Last-Modified` needs no configuration.
 
 See the [browser demo](https://kanahiro.github.io/cloud-optimized-geoparquet/) for MapLibre GL JS and deck.gl usage, or use [@cogp/maplibre](https://www.npmjs.com/package/@cogp/maplibre) to connect COGP directly to a MapLibre vector source.
 
