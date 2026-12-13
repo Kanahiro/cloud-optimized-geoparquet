@@ -52,7 +52,7 @@ The referenced top-level column MUST be a required struct. Each key in
 child MUST have a corresponding metadata entry.
 
 ```text
-Vertex = required struct<gap: required int32, x: required int32, y: required int32>
+Vertex = required fixed_len_byte_array(12)
 
 MultiLineString = list<list<Vertex>>
 MultiPolygon    = list<list<list<Vertex>>>
@@ -64,9 +64,11 @@ MultiPolygon    = list<list<list<Vertex>>>
 ```
 
 Lists MUST use the standard Parquet LIST logical representation. Only each LoD
-child's outermost list may be null. Nested lists, vertex structs, and their
-values MUST be non-null. Fields of a vertex MUST be named `gap`, `x` and `y`, in
-that order.
+child's outermost list may be null. Nested lists and vertices MUST be non-null.
+
+A vertex holds three little-endian 32-bit integers, `gap`, `x` and `y`, in
+that order. Storing them in one Parquet leaf keeps the vertices of a row on a
+single run of pages and stores the list levels once.
 
 For MultiLineString, the outermost list contains lines, each a list of
 vertices. For MultiPolygon, it contains polygons, each a non-empty list of
@@ -103,7 +105,7 @@ polygon, part and vertex order, whether that vertex comes from the base or from
 this value. The first vertex of a row is relative to `(0, 0)`. Every decoded
 integer coordinate MUST lie in the signed 32-bit range.
 
-Each difference `d` is stored zigzag-encoded, as the int32 with the bits of
+Each difference `d` is stored zigzag-encoded, as the 32 bits of
 `(d << 1) ^ (d >> 31)`, so that small differences of either sign have zero
 high bytes. A reader decodes a stored `z` as `(z >>> 1) ^ -(z & 1)`.
 
@@ -155,8 +157,9 @@ them; producers order polygons, and the rings of each polygon, by the LoD that
 introduces them.
 
 The encoding does not prescribe a Parquet value encoding or compression codec.
-Zigzag-encoded differences are small non-negative integers, which suit
-`BYTE_STREAM_SPLIT` with a general-purpose codec.
+The three fields are small non-negative integers, which suit
+`BYTE_STREAM_SPLIT` with a general-purpose codec: it stores each of the twelve
+bytes of the vertices of a page as its own stream.
 
 ## Reader behavior
 
@@ -167,8 +170,8 @@ lies past its effective boundary, contributes nothing and need not be fetched
 there.
 
 A reader that kept the decoded geometry of a LoD can refine it by fetching
-only the LoDs between it and the wanted one. The number of values of the `x`
-leaf of a LoD in the footer is the number of vertices it adds, so the vertex
+only the LoDs between it and the wanted one. The number of non-null values of
+a LoD in the footer is the number of vertices it adds, so the vertex
 count of each level is known before any geometry is fetched.
 
 ## Validation

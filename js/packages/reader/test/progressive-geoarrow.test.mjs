@@ -9,19 +9,19 @@ import { readRecords } from './helpers.mjs';
 function leaf(pages) {
   let event = 0, value = 0;
   const indexed = pages.map(([values, definitionLevels, repetitionLevels]) => {
-    const page = { values: Int32Array.from(values), definitionLevels, repetitionLevels,
+    const page = { values, definitionLevels, repetitionLevels,
       eventStart: event, eventEnd: event + repetitionLevels.length, valueStart: value };
     event = page.eventEnd; value += values.length;
     return page;
   });
   return { rowStart: 0, rowOffsets: [0, event], valueOffsets: [0, value], pages: indexed };
 }
-const zigzag = n => (n << 1) ^ (n >> 31);
+// A stored vertex: little-endian gap, zigzag x, zigzag y.
+const vertex = ([gap, x, y]) =>
+  new Uint8Array(Int32Array.of(gap, (x << 1) ^ (x >> 31), (y << 1) ^ (y >> 31)).buffer);
 // One LoD of a row: its vertices as [gap, x, y], with the levels of its events.
 function lod(vertices, definitionLevels, repetitionLevels, maxDefinitionLevel) {
-  const [gap, x, y] = [0, 1, 2].map(i =>
-    leaf([[vertices.map(v => i ? zigzag(v[i]) : v[i]), definitionLevels, repetitionLevels]]));
-  return { gap, x, y, maxDefinitionLevel };
+  return { vertices: leaf([[vertices.map(vertex), definitionLevels, repetitionLevels]]), maxDefinitionLevel };
 }
 function decode(type, depth, chain) {
   const builder = new GeometryBuilder(true);
@@ -57,18 +57,13 @@ test('each LoD inserts its vertices into the geometry of its base', () => {
   assert.deepEqual(decode(6, 3, [absent, unchanged]), { xy: [], geometry: [0, 0], polygons: [0], rings: [0] });
 });
 
-test('a row continues across the pages of each leaf independently', () => {
-  const split = (values, at) => leaf([
-    [values.slice(0, at), [], [0, 3, 2, 3, 3, 1, 3, 3].slice(0, at)],
-    [values.slice(at), [], [0, 3, 2, 3, 3, 1, 3, 3].slice(at)],
-  ]);
-  const paged = {
-    gap: split([1, 2, 0, 0, 0, 0, 0, 0], 1),
-    x: split([5, -10, 4, 2, 0, 14, 5, 0].map(zigzag), 4),
-    y: split([-3, 0, -6, 0, 2, -6, 0, 5].map(zigzag), 7),
-    maxDefinitionLevel: 4,
-  };
-  assert.deepEqual(decode(6, 3, [triangle, paged, hole]), decode(6, 3, [triangle, refined, hole]));
+test('a row continues across the pages of its leaf', () => {
+  const values = refined.vertices.pages[0].values, levels = [0, 3, 2, 3, 3, 1, 3, 3];
+  for (const at of [1, 4, 7]) {
+    const paged = { maxDefinitionLevel: 4, vertices: leaf([
+      [values.slice(0, at), [], levels.slice(0, at)], [values.slice(at), [], levels.slice(at)]]) };
+    assert.deepEqual(decode(6, 3, [triangle, paged, hole]), decode(6, 3, [triangle, refined, hole]));
+  }
 });
 
 test('lines are refined without closing them', () => {
@@ -92,8 +87,6 @@ test('values that contradict their base are rejected', () => {
   assert.throws(() => decode(6, 3, [triangle, refined, lod([[1, 1, 1]], [], [0], 4)]), /drops a part/);
   // The hole of the first polygon is missing.
   assert.throws(() => decode(6, 3, [triangle, refined, lod([], [3, 3], [0, 1], 4)]), /drops a part/);
-  const short = { ...refined, y: leaf([[[1], [], [0]]]) };
-  assert.throws(() => decode(6, 3, [triangle, short]), /mismatched leaves/);
 });
 
 test('fixture: every level decodes from its chain, sharing the vertices of coarser levels', async () => {
@@ -139,7 +132,7 @@ test('fixture: every level decodes from its chain, sharing the vertices of coars
     let stored = 0;
     for (let lod = 0; lod <= maxLevel; lod++) {
       for (const c of chunks(`l${lod}`, groups)) {
-        if (c.path_in_schema.at(-1) === 'x') stored += Number(c.num_values) - Number(c.statistics.null_count);
+        stored += Number(c.num_values) - Number(c.statistics.null_count);
       }
     }
     assert.equal(vertices, stored, `level ${maxLevel}`);

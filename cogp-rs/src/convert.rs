@@ -795,16 +795,22 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         // Progressive values are small integers of both signs, whose high
         // bytes compress best apart from the low ones.
         let (leaves, encoding): (&[&str], _) = if overview.progressive {
-            (&["gap", "x", "y"], Encoding::BYTE_STREAM_SPLIT)
+            (&[], Encoding::BYTE_STREAM_SPLIT)
         } else {
             (&["x", "y"], Encoding::DELTA_BINARY_PACKED)
         };
-        for leaf in leaves {
-            let mut path = vec![overview_column.clone(), overview.id.clone()];
-            for _ in 0..if overview.polygon { 3 } else { 2 } {
-                path.extend(["list".to_string(), "element".to_string()]);
-            }
-            path.push(leaf.to_string());
+        let mut element = vec![overview_column.clone(), overview.id.clone()];
+        for _ in 0..if overview.polygon { 3 } else { 2 } {
+            element.extend(["list".to_string(), "element".to_string()]);
+        }
+        // A progressive vertex is the list element itself.
+        for leaf in leaves
+            .iter()
+            .map(Some)
+            .chain(leaves.is_empty().then_some(None))
+        {
+            let mut path = element.clone();
+            path.extend(leaf.map(|leaf| leaf.to_string()));
             props_builder = props_builder.set_column_encoding(ColumnPath::from(path), encoding);
         }
     }
@@ -1210,15 +1216,11 @@ fn coordinate_fields() -> Fields {
     ])
 }
 
-/// A vertex a progressive level adds: `gap` vertices of the level before it
-/// lie between the previous added vertex of the part and this one.
-fn added_vertex_fields() -> Fields {
-    Fields::from(vec![
-        Field::new("gap", DataType::Int32, false),
-        Field::new("x", DataType::Int32, false),
-        Field::new("y", DataType::Int32, false),
-    ])
-}
+/// A vertex a progressive level adds, as little-endian gap, zigzag x and
+/// zigzag y: `gap` vertices of the level before it lie between the previous
+/// added vertex of the part and this one. One leaf keeps a row's vertices on one run of pages and stores the list
+/// levels once; byte stream split still compresses each byte of each field apart.
+const ADDED_VERTEX: DataType = DataType::FixedSizeBinary(12);
 
 fn list_type(element: DataType) -> DataType {
     DataType::List(Arc::new(Field::new("element", element, false)))
@@ -1228,11 +1230,11 @@ fn overviews_struct_field(plan: &[OverviewPlan]) -> Field {
     let children: Vec<_> = plan
         .iter()
         .map(|overview| {
-            let mut data_type = list_type(list_type(DataType::Struct(if overview.progressive {
-                added_vertex_fields()
+            let mut data_type = list_type(list_type(if overview.progressive {
+                ADDED_VERTEX
             } else {
-                coordinate_fields()
-            })));
+                DataType::Struct(coordinate_fields())
+            }));
             if overview.polygon {
                 data_type = list_type(data_type);
             }
@@ -1983,7 +1985,7 @@ fn build_progressive_lod(
     covered: bool,
 ) -> Result<ArrayRef> {
     let shift = [0, 1].map(|axis| (lod.offset[axis] / lod.scale[axis]) as i64);
-    let (mut gaps, mut xs, mut ys) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut vertices, mut count) = (Vec::<u8>::new(), 0usize);
     let mut parts = vec![0i32];
     let mut members = vec![0i32];
     let mut rows = vec![0i32];
@@ -2021,15 +2023,16 @@ fn build_progressive_lod(
                                             anyhow!("overview coordinate exceeds the signed 32-bit range; use coarser resolutions")
                                         })
                                 };
-                                gaps.push(gap);
-                                xs.push(cell(0)?);
-                                ys.push(cell(1)?);
+                                for value in [gap, cell(0)?, cell(1)?] {
+                                    vertices.extend(value.to_le_bytes());
+                                }
+                                count += 1;
                                 gap = 0;
                             }
                             std::cmp::Ordering::Greater => {}
                         }
                     }
-                    parts.push(i32::try_from(xs.len())?);
+                    parts.push(i32::try_from(count)?);
                 }
                 members.push(i32::try_from(parts.len() - 1)?);
             }
@@ -2040,14 +2043,11 @@ fn build_progressive_lod(
             parts.len() - 1
         })?);
     }
-    let vertices: ArrayRef = Arc::new(StructArray::new(
-        added_vertex_fields(),
-        vec![gaps, xs, ys]
-            .into_iter()
-            .map(|values| Arc::new(arrow::array::Int32Array::from(values)) as ArrayRef)
-            .collect(),
+    let vertices: ArrayRef = Arc::new(arrow::array::FixedSizeBinaryArray::try_new(
+        12,
+        vertices.into(),
         None,
-    ));
+    )?);
     let wrap = |offsets: Vec<i32>, child: ArrayRef, nulls| -> Result<ArrayRef> {
         Ok(Arc::new(ListArray::try_new(
             Arc::new(Field::new("element", child.data_type().clone(), false)),

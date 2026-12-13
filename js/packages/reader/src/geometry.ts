@@ -316,18 +316,20 @@ class LeafCursor {
     this.repetition = event === 0 ? 0 : this.page.repetitionLevels[index]!;
   }
 
-  take(): number {
-    return this.page.values[this.value++] as number;
+  take(): Uint8Array {
+    return this.page.values[this.value++] as Uint8Array;
   }
 }
 
-/** One LoD of a `progressive_geoarrow` chain as hyparquet column leaves. */
+/** One LoD of a `progressive_geoarrow` chain as its hyparquet column leaf of 12-byte vertices. */
 export interface ProgressiveLeaves {
-  gap: LevelLeaf;
-  x: LevelLeaf;
-  y: LevelLeaf;
+  vertices: LevelLeaf;
   maxDefinitionLevel: number;
 }
+
+const int32 = (bytes: Uint8Array, at: number) =>
+  bytes[at]! | bytes[at + 1]! << 8 | bytes[at + 2]! << 16 | bytes[at + 3]! << 24;
+const unzigzag = (z: number) => (z >>> 1) ^ -(z & 1);
 
 // Module-scope scratch for `appendProgressiveLeaves`, which runs once per row:
 // the row's vertices, the vertex count of each part, the part count of each
@@ -336,7 +338,7 @@ let rowX = new Int32Array(256), rowY = new Int32Array(256);
 let nextX = new Int32Array(256), nextY = new Int32Array(256);
 let partSizes: number[] = [], polygonParts: number[] = [];
 let nextPartSizes: number[] = [], nextPolygonParts: number[] = [];
-const gapCursor = new LeafCursor(), xCursor = new LeafCursor(), yCursor = new LeafCursor();
+const cursor = new LeafCursor();
 
 /**
  * Append one `progressive_geoarrow` row: decode `chain`, ordered from the LoD
@@ -353,16 +355,13 @@ export function appendProgressiveLeaves(builder: GeometryBuilder, type: Geometry
   for (const lod of chain) {
     if (!lod) continue;
     const full = lod.maxDefinitionLevel;
-    gapCursor.seek(lod.gap, row); xCursor.seek(lod.x, row); yCursor.seek(lod.y, row);
-    const events = gapCursor.events;
-    if (!events || events !== xCursor.events || events !== yCursor.events
-      || gapCursor.values !== xCursor.values || gapCursor.values !== yCursor.values) {
-      throw new Error('progressive_geoarrow overview has mismatched leaves');
-    }
-    gapCursor.at(0);
+    cursor.seek(lod.vertices, row);
+    const events = cursor.events;
+    if (!events) throw new Error('progressive_geoarrow overview is missing a row');
+    cursor.at(0);
     // Null past the LoD's boundary, or an empty list: nothing to add.
-    if (events === 1 && gapCursor.definition !== -1 && gapCursor.definition <= full - depth) continue;
-    const capacity = count + gapCursor.values;
+    if (events === 1 && cursor.definition !== -1 && cursor.definition <= full - depth) continue;
+    const capacity = count + cursor.values;
     if (capacity > nextX.length) {
       nextX = new Int32Array(Math.max(capacity, nextX.length * 2));
       nextY = new Int32Array(nextX.length);
@@ -379,9 +378,9 @@ export function appendProgressiveLeaves(builder: GeometryBuilder, type: Geometry
       partStart = out;
     };
     for (let e = 0; e < events; e++) {
-      gapCursor.at(e);
-      const definition = gapCursor.definition === -1 ? full : gapCursor.definition;
-      const repetition = gapCursor.repetition;
+      cursor.at(e);
+      const definition = cursor.definition === -1 ? full : cursor.definition;
+      const repetition = cursor.repetition;
       if (definition < full - 1) throw new Error('progressive_geoarrow overview has an empty polygon');
       if (e === 0 || repetition < depth) {
         if (e !== 0) finishPart();
@@ -398,14 +397,13 @@ export function appendProgressiveLeaves(builder: GeometryBuilder, type: Geometry
         if (definition !== full && left === 0) throw new Error('progressive_geoarrow overview has an empty part');
       }
       if (definition !== full) continue;
-      const gap = gapCursor.take();
+      const vertex = cursor.take();
+      const gap = int32(vertex, 0);
       if (gap < 0 || gap > left) throw new Error('progressive_geoarrow overview gap exceeds the existing vertices');
       left -= gap;
       for (let i = 0; i < gap; i++) { px = nextX[out] = rowX[source]!; py = nextY[out++] = rowY[source++]!; }
-      xCursor.advance(e); yCursor.advance(e);
-      const zx = xCursor.take(), zy = yCursor.take(); // zigzag differences
-      px = nextX[out] = px + ((zx >>> 1) ^ -(zx & 1));
-      py = nextY[out++] = py + ((zy >>> 1) ^ -(zy & 1));
+      px = nextX[out] = px + unzigzag(int32(vertex, 4));
+      py = nextY[out++] = py + unzigzag(int32(vertex, 8));
     }
     finishPart();
     if (polygon + 1 < polygonParts.length || partInPolygon < (polygonParts[polygon] ?? 0)) {

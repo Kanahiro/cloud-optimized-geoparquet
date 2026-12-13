@@ -1751,12 +1751,14 @@ fn progressive_overviews_store_each_vertex_once() {
                 .row_groups()
                 .iter()
                 .map(|group| {
-                    let x = group.columns().iter().find(|column| {
-                        let path = column.column_path().parts();
-                        path.get(1) == Some(&format!("l{lod}")) && path.last().unwrap() == "x"
-                    });
-                    let x = x.unwrap();
-                    x.num_values() - x.statistics().unwrap().null_count_opt().unwrap() as i64
+                    let leaf = group
+                        .columns()
+                        .iter()
+                        .find(|column| {
+                            column.column_path().parts().get(1) == Some(&format!("l{lod}"))
+                        })
+                        .unwrap();
+                    leaf.num_values() - leaf.statistics().unwrap().null_count_opt().unwrap() as i64
                 })
                 .collect()
         })

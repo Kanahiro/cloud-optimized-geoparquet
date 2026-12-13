@@ -471,22 +471,18 @@ pub(crate) fn validate_overviews_schema(
                 break;
             }
         }
-        let leaves: &[&str] = if overviews.is_progressive() {
-            &["gap", "x", "y"]
+        let element = if overviews.is_progressive() {
+            valid &= data_type == &DataType::FixedSizeBinary(12);
+            "12-byte values"
         } else {
-            &["x", "y"]
+            valid &= matches!(data_type, DataType::Struct(axes)
+                if axes.len() == 2 && ["x", "y"].iter().zip(axes.iter()).all(|(name, axis)|
+                    axis.name() == name && axis.data_type() == &DataType::Int32 && !axis.is_nullable()));
+            "struct<x: int32, y: int32>"
         };
-        valid &= matches!(data_type, DataType::Struct(axes)
-            if axes.len() == leaves.len() && leaves.iter().zip(axes.iter()).all(|(name, axis)|
-                axis.name() == name && axis.data_type() == &DataType::Int32 && !axis.is_nullable()));
         if !valid {
             errors.push(format!(
-                "`{column}.{name}` must be a nullable {depth}-level list of non-null struct<{}>",
-                leaves
-                    .iter()
-                    .map(|leaf| format!("{leaf}: int32"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                "`{column}.{name}` must be a nullable {depth}-level list of non-null {element}"
             ));
         }
     }

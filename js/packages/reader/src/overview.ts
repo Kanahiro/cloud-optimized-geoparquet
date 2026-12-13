@@ -69,7 +69,7 @@ export function projectOverviewMetadata<T extends OverviewFileMetadata>(metadata
  * Check the physical schema of the declared overview column: a required
  * struct whose children map one-to-one to the declared LoDs, each a nullable
  * standard LIST nested to its geometry type's depth, ending in a required
- * struct of required signed int32 `x`, `y`, after `gap` for
+ * struct of required signed int32 `x`, `y`, or in required 12-byte values for
  * `progressive_geoarrow`.
  */
 export function validateOverviewSchema(schema: readonly SchemaElementLike[], overviews: SupportedOverviewsMetadata): void {
@@ -86,10 +86,9 @@ export function validateOverviewSchema(schema: readonly SchemaElementLike[], ove
     const child = children.find(({ index }) => schema[index]!.name === lod);
     if (!child) throw new Error(`geo.lod.overviews.lods.${lod} has no \`${column}.${lod}\` field`);
     const { depth } = geoArrowLayout(metadata.geometry_type);
-    const leaves = overviews.encoding === 'progressive_geoarrow' ? ['gap', 'x', 'y'] : ['x', 'y'];
-    const invalid = () => new Error(
-      `\`${column}.${lod}\` must be a nullable ${depth}-level list of non-null struct<${
-        leaves.map(name => `${name}: int32`).join(', ')}>`);
+    const progressive = overviews.encoding === 'progressive_geoarrow';
+    const invalid = () => new Error(`\`${column}.${lod}\` must be a nullable ${depth}-level list of non-null ${
+      progressive ? '12-byte values' : 'struct<x: int32, y: int32>'}`);
     let index = child.index;
     for (let level = 0; level < depth; level++) {
       const list = schema[index]!;
@@ -102,8 +101,10 @@ export function validateOverviewSchema(schema: readonly SchemaElementLike[], ove
       index += 2;
     }
     const coordinate = schema[index]!;
-    if (coordinate.num_children !== leaves.length || coordinate.type !== undefined
-      || leaves.some((name, i) => schema[index + 1 + i]?.name !== name || !isInt32(schema[index + 1 + i]!))) {
+    if (progressive) {
+      if (coordinate.type !== 'FIXED_LEN_BYTE_ARRAY' || coordinate.type_length !== 12) throw invalid();
+    } else if (coordinate.num_children !== 2 || coordinate.type !== undefined
+      || ['x', 'y'].some((name, i) => schema[index + 1 + i]?.name !== name || !isInt32(schema[index + 1 + i]!))) {
       throw invalid();
     }
   }

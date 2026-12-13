@@ -135,10 +135,15 @@ pub(crate) fn refine_progressive(
         for (index, part) in parts.iter_mut().enumerate() {
             let added = list(member.as_ref(), index)?;
             ensure!(added.null_count() == 0, "null overview vertex");
-            let added = structure(added.as_ref())?;
-            let gaps = integers(child(added, "gap")?)?;
-            let xs = integers(child(added, "x")?)?;
-            let ys = integers(child(added, "y")?)?;
+            let added = added
+                .as_any()
+                .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
+                .filter(|added| added.value_length() == 12)
+                .context("progressive overview vertices must be 12-byte values")?;
+            let field = |vertex: usize, field: usize| {
+                let bytes = &added.value(vertex)[field * 4..field * 4 + 4];
+                i32::from_le_bytes(bytes.try_into().unwrap())
+            };
             let existing = std::mem::take(part);
             ensure!(
                 !existing.is_empty() || !added.is_empty(),
@@ -146,7 +151,7 @@ pub(crate) fn refine_progressive(
             );
             let mut kept = existing.iter();
             for vertex in 0..added.len() {
-                let gap = usize::try_from(gaps.value(vertex))
+                let gap = usize::try_from(field(vertex, 0))
                     .ok()
                     .filter(|gap| *gap <= kept.len())
                     .context("progressive overview gap exceeds the existing vertices")?;
@@ -156,8 +161,8 @@ pub(crate) fn refine_progressive(
                 }
                 let unzigzag = |z: i32| i64::from(((z as u32) >> 1) as i32 ^ -(z & 1));
                 previous = [
-                    previous[0] + unzigzag(xs.value(vertex)),
-                    previous[1] + unzigzag(ys.value(vertex)),
+                    previous[0] + unzigzag(field(vertex, 1)),
+                    previous[1] + unzigzag(field(vertex, 2)),
                 ];
                 ensure!(
                     previous.iter().all(|cell| i32::try_from(*cell).is_ok()),
