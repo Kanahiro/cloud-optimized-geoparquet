@@ -175,6 +175,15 @@ enum GridGeometry {
 }
 
 impl GridGeometry {
+    /// Coordinates this geometry encodes to, counting each ring's closing vertex.
+    fn vertex_count(&self) -> usize {
+        match self {
+            Self::Points { points, .. } => points.len(),
+            Self::Lines { lines, .. } => lines.iter().map(Vec::len).sum(),
+            Self::Polygons(polygons) => polygons.iter().flatten().map(|ring| ring.len() + 1).sum(),
+        }
+    }
+
     fn scaled(mut self, factor: i64) -> Self {
         let scale = |point: &mut Point| *point = [point[0] * factor, point[1] * factor];
         match &mut self {
@@ -272,6 +281,28 @@ pub fn first_viable_level(bytes: &[u8], levels: &[OverviewParams]) -> Result<usi
         bail!("geometry cannot be represented as a valid rendering overview at the final level");
     }
     Ok(levels.len() - 1)
+}
+
+/// Vertices the overview of each level holds, without encoding it. Used to
+/// size LoDs before any is written; a level whose grid collapses the geometry
+/// counts its surrogate.
+pub fn overview_vertex_counts(bytes: &[u8], levels: &[OverviewParams]) -> Result<Vec<u32>> {
+    let mut geometry = parse_complete_geometry(bytes)?;
+    if !has_coordinates(&geometry) {
+        return Ok(vec![0; levels.len()]);
+    }
+    strip_to_xy(&mut geometry);
+    levels
+        .iter()
+        .map(|params| {
+            validate_params(params)?;
+            let built = match build_overview(&geometry, params) {
+                OverviewOutcome::Built(built) => Some(built),
+                _ => rendering_fallback(&geometry, quantization_grid(params.tolerance)),
+            };
+            Ok(built.map_or(0, |built| built.vertex_count() as u32))
+        })
+        .collect()
 }
 
 enum OverviewOutcome {
@@ -1461,6 +1492,22 @@ mod tests {
     fn polygon_viability_defers_until_a_ring_survives() {
         let wkb = polygon_wkb(&[square(0., 0., 1.)]);
         assert_eq!(first_viable_level(&wkb, &levels(&[10.0, 0.1])).unwrap(), 1);
+    }
+
+    #[test]
+    fn vertex_counts_match_the_encoded_overviews() {
+        let line = line_wkb(&[(0., 0.), (50., 3.), (100., 0.)]);
+        for wkb in [polygon_wkb(&[square(0., 0., 100.)]), line] {
+            let tolerances = [8.0, 0.5];
+            let encoded: Vec<_> = tolerances
+                .iter()
+                .map(|t| quantized_overview(&wkb, *t, [0., 0.]).unwrap().x.len() as u32)
+                .collect();
+            assert_eq!(
+                overview_vertex_counts(&wkb, &levels(&tolerances)).unwrap(),
+                encoded
+            );
+        }
     }
 
     #[test]
