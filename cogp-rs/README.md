@@ -170,10 +170,10 @@ gives each level roughly the detail of the next finer one.
 - `--point-thinning-factor` (default `4`) — point-like features (WKB
   `Point` / `MultiPoint`) thin on a grid this many times coarser per axis
   than the level Resolution, yielding approximately `factor²` fewer points than a
-  factor of `1`, which keeps one winner per Resolution-sized cell. Grid thinning
-  applies only to points: lines and
-  polygons are assigned as soon as they meet their visibility threshold,
-  because a bbox center cannot represent an extended geometry's footprint.
+  factor of `1`, which keeps one winner per Resolution-sized cell. One winner
+  per cell applies only to points: a bbox center cannot represent an extended
+  geometry's footprint, so lines and polygons enter at their visibility
+  threshold and are limited only by the pooled density below.
 - `--line-visibility-factor` (default `4`) — coarsest level at which a
   LineString is considered independently meaningful: its bbox diagonal must
   reach `factor · Resolution` of that level. Lines are 1D so a diagonal equal to
@@ -186,12 +186,26 @@ gives each level roughly the detail of the next finer one.
   `--line-visibility-factor`: a polygon below the threshold is excluded from
   that level and deferred to a finer one. The default keeps coarse levels from
   being crowded by tiny polygons.
+- `--line-thinning-factor` / `--polygon-thinning-factor` (default `4`) — density
+  limit for lines and polygons that already meet their visibility threshold.
+  The limit averages one feature per `factor²` resolution units, the density
+  the point grid allows, but is pooled: a cell `16 · factor` units wide holds
+  256 features, counted by bbox center and including those of coarser levels.
+  Neighbors therefore do not knock each other out; only a cell over its
+  capacity defers features, lowest priority first, to the next level, where
+  cells are smaller. The defaults leave typical data unchanged and bound the
+  rows a viewport can match in very dense or heavily overlapping data, such as
+  stacked GPS traces. Raise a factor to thin earlier; `0` removes the limit.
+  As with point thinning, features are counted where their bbox center lies.
 - `--priority-column` — attribute column that decides which feature wins when several
-  points contend for the same thinning cell. When set it is the primary criterion: the
+  contend for the same thinning cell. When set it is the primary criterion: the
   higher-ranked feature survives to coarser levels, so the more important one is
-  kept (e.g. keep the higher-population city). Bbox size
+  kept (e.g. keep the higher-population city, or the higher road class). Bbox size
   only breaks ties between equal-valued features — and then a deterministic
-  row-index hash. It does not affect line or polygon level assignment. The column
+  row-index hash. Points always compete; lines and polygons compete only in
+  cells over their density limit, so raise `--line-thinning-factor` or
+  `--polygon-thinning-factor` to let this column decide more of their levels.
+  It never admits a line or polygon below its visibility threshold. The column
   must be rank-able (numeric, boolean, or string); rows whose value is null always
   lose the tie.
 - `--priority-column-order` (default `desc`) — direction for `--priority-column`: `desc` keeps

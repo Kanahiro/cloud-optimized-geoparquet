@@ -186,6 +186,8 @@ fn convert_args(input: &std::path::Path, output: &std::path::Path) -> ConvertArg
         point_thinning_factor: 4.0,
         line_visibility_factor: 2.0,
         polygon_visibility_factor: 4.0,
+        line_thinning_factor: 4.0,
+        polygon_thinning_factor: 4.0,
         priority_column: None,
         priority_column_order: PriorityColumnOrder::Desc,
         geoparquet_version: GeoParquetVersion::V2_0,

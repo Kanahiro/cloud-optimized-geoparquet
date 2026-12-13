@@ -19,6 +19,7 @@ use parquet::file::metadata::KeyValue;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 use rayon::prelude::*;
+use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -112,13 +113,23 @@ pub struct ConvertArgs {
     /// smaller polygons to finer levels without changing their geometries.
     #[arg(long, default_value_t = 4.0)]
     pub polygon_visibility_factor: f64,
+    /// Density limit for lines: on average at most one line per factor²
+    /// resolution units, pooled over cells of 16·factor units that hold 256
+    /// lines each, counting those of coarser levels. Lines over the limit are
+    /// deferred to finer levels, lowest priority first. Set to 0 for no limit.
+    #[arg(long, default_value_t = 4.0)]
+    pub line_thinning_factor: f64,
+    /// Density limit for polygons, as --line-thinning-factor.
+    #[arg(long, default_value_t = 4.0)]
+    pub polygon_thinning_factor: f64,
     /// Attribute column deciding which feature wins when several contend for the
-    /// same point-thinning cell. When set it is the primary criterion: the
+    /// same thinning cell. When set it is the primary criterion: the
     /// higher-ranked feature survives to coarser levels, so the more important
     /// one is kept instead of an arbitrary one. Bbox size only breaks ties
     /// between equal-valued features, then a deterministic row-index hash.
-    /// Line and polygon features do not compete in cells, so this option does
-    /// not affect their level. The
+    /// Lines and polygons compete only where they exceed their density limit;
+    /// raise their thinning factor to make this column decide more of their
+    /// levels. The
     /// column must be rank-able: numeric, boolean, or string. Rows whose value
     /// is null always lose the tie.
     #[arg(long)]
@@ -354,6 +365,14 @@ pub fn run(args: ConvertArgs) -> Result<()> {
             bail!("{name} must be positive and finite (got {value})");
         }
     }
+    for (name, value) in [
+        ("--line-thinning-factor", args.line_thinning_factor),
+        ("--polygon-thinning-factor", args.polygon_thinning_factor),
+    ] {
+        if !(value.is_finite() && value >= 0.0) {
+            bail!("{name} must be non-negative and finite (got {value})");
+        }
+    }
     if args.row_group_size == 0 {
         bail!("--row-group-size must be >= 1");
     }
@@ -541,8 +560,6 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         },
         &sort_ranks,
     )?;
-    drop(kinds);
-    drop(sort_ranks);
     let family = input_geo
         .as_ref()
         .and_then(|g| g.columns.get(&geom_col_name))
@@ -604,6 +621,28 @@ pub fn run(args: ConvertArgs) -> Result<()> {
             }
         }
     }
+    // Density competes only among features that can already be drawn, so it
+    // follows the overview viability pass.
+    for (kind, factor) in [
+        (GeomKind::Line, args.line_thinning_factor),
+        (GeomKind::Polygon, args.polygon_thinning_factor),
+    ] {
+        if factor > 0.0 {
+            assignment = thin_cells(
+                &bboxes,
+                &kinds,
+                |k| k == kind,
+                &resolutions,
+                factor * (EXTENDED_CELL_CAPACITY as f64).sqrt(),
+                EXTENDED_CELL_CAPACITY,
+                &sort_ranks,
+                assignment,
+                TARGET_ROWS_PER_PARTITION,
+            );
+        }
+    }
+    drop(kinds);
+    drop(sort_ranks);
     // Keep each feature's rendering entry level: root consolidation changes
     // physical placement, but not when its geometry becomes displayable.
     let overview_entry_levels = if with_overviews {
@@ -1952,6 +1991,10 @@ fn consolidate_sparse_root(assignment: &mut [u16], level_count: usize, minimum: 
     }
 }
 
+/// Average competing rows per hash partition of the thinning grid, bounding
+/// the rows sorted at once on large inputs.
+const TARGET_ROWS_PER_PARTITION: usize = 1_000_000;
+
 /// Per-kind multipliers on `prec` for the visibility (eligibility) threshold.
 /// Points are excluded — they have no extent, so they are always eligible
 /// from level 0 regardless of any factor.
@@ -1983,42 +2026,55 @@ fn point_cell_key(bbox: &Bbox, pitch: f64) -> (i64, i64) {
     )
 }
 
-/// Assign points by grid thinning. At each level, eligible points compete in
-/// grid cells; cells occupied by coarser winners block finer candidates.
+/// Features kept per pooled density cell for lines and polygons. The cell is
+/// `sqrt(capacity) · factor` resolution units wide, so the average density is
+/// one feature per `factor²`, as on the point grid.
+const EXTENDED_CELL_CAPACITY: usize = 256;
+
+/// Cell competition for the rows whose kind satisfies `select`.
+///
+/// On entry `assigned[row]` is the coarsest level a row may enter. At each
+/// level the rows entering there compete in grid cells keyed by bbox center.
+/// A cell holds at most `capacity` rows, counting those already placed at
+/// coarser levels; the highest-priority candidates take the free slots and
+/// the rest are deferred one level. Everything left enters the last level.
 ///
 /// Cells are hash-partitioned before choosing winners. The partition target
 /// controls average row count, not a hard per-partition memory limit.
-fn assign_points(
+#[allow(clippy::too_many_arguments)]
+fn thin_cells(
     bboxes: &[Bbox],
     kinds: &[GeomKind],
+    select: impl Fn(GeomKind) -> bool + Sync,
     resolutions: &[f64],
-    point_thin_mul: f64,
+    pitch_factor: f64,
+    capacity: usize,
     sort_ranks: &[u64],
     mut assigned: Vec<u16>,
     target_rows_per_partition: usize,
 ) -> Vec<u16> {
-    const UNASSIGNED: u16 = u16::MAX;
-    // Bound the rows held in simultaneous cell maps, in units of the target.
+    // Bound the rows sorted simultaneously, in units of the target.
     const TARGET_PARTITIONS_IN_FLIGHT: usize = 4;
-    debug_assert!(target_rows_per_partition > 0);
-    let last_level = (resolutions.len() - 1) as u16;
-    let mut remaining_nonempty = 0;
-    for (row, kind) in kinds.iter().enumerate() {
-        if *kind == GeomKind::Point {
-            assigned[row] = UNASSIGNED;
-            remaining_nonempty += usize::from(!bboxes[row].is_empty());
-        }
+    debug_assert!(target_rows_per_partition > 0 && capacity > 0);
+    let last_level = resolutions.len() - 1;
+    let competes = |row: usize| select(kinds[row]) && !bboxes[row].is_empty();
+    let competing = (0..kinds.len())
+        .into_par_iter()
+        .filter(|row| competes(*row))
+        .count();
+    if competing == 0 {
+        return assigned;
     }
     // Small inputs still get one partition per thread. Waves then hold about
     // `TARGET_PARTITIONS_IN_FLIGHT` partitions' worth of target rows at once.
-    let partition_count = remaining_nonempty
+    let partition_count = competing
         .div_ceil(target_rows_per_partition)
         .max(rayon::current_num_threads())
         .max(1)
         .next_power_of_two();
     let partitions_in_flight = (TARGET_PARTITIONS_IN_FLIGHT * target_rows_per_partition)
         .saturating_mul(partition_count)
-        .div_ceil(remaining_nonempty.max(1))
+        .div_ceil(competing)
         .clamp(1, partition_count);
     let mask = partition_count - 1;
     let partition = |(x, y): (i64, i64)| {
@@ -2030,73 +2086,77 @@ fn assign_points(
         hash = hash.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
         (hash as usize) & mask
     };
-    let rank = |row: u32| {
-        priority(
-            &bboxes[row as usize],
-            sort_ranks.get(row as usize).copied().unwrap_or(0),
-            row,
-        )
-    };
     let mut partitions: Vec<Vec<u32>> = (0..partition_count).map(|_| Vec::new()).collect();
 
-    for (level_i, prec) in resolutions.iter().enumerate().take(last_level as usize) {
-        if remaining_nonempty == 0 {
-            break;
+    for (level_i, prec) in resolutions.iter().enumerate().take(last_level) {
+        let level = level_i as u16;
+        // Rows deferred past this level cannot affect it.
+        let involved = |row: usize| competes(row) && assigned[row] <= level;
+        if !(0..kinds.len())
+            .into_par_iter()
+            .any(|row| competes(row) && assigned[row] == level)
+        {
+            continue;
         }
-        let pitch = *prec * point_thin_mul;
+        let pitch = *prec * pitch_factor;
         let mut counts = vec![0usize; partition_count];
-        for (row, kind) in kinds.iter().enumerate() {
-            if *kind == GeomKind::Point && !bboxes[row].is_empty() {
-                let key = point_cell_key(&bboxes[row], pitch);
-                counts[partition(key)] += 1;
+        for row in 0..kinds.len() {
+            if involved(row) {
+                counts[partition(point_cell_key(&bboxes[row], pitch))] += 1;
             }
         }
         for (rows, count) in partitions.iter_mut().zip(counts) {
             rows.clear();
             rows.reserve(count);
         }
-        for (row, kind) in kinds.iter().enumerate() {
-            if *kind == GeomKind::Point && !bboxes[row].is_empty() {
-                let key = point_cell_key(&bboxes[row], pitch);
-                partitions[partition(key)].push(row as u32);
+        for row in 0..kinds.len() {
+            if involved(row) {
+                partitions[partition(point_cell_key(&bboxes[row], pitch))].push(row as u32);
             }
         }
 
         for wave in partitions.chunks(partitions_in_flight) {
-            let winners: Vec<Vec<u32>> = wave
+            let deferred: Vec<Vec<u32>> = wave
                 .par_iter()
                 .map(|rows| {
-                    // None means a previously assigned coarse point blocks this cell.
-                    let mut cells: HashMap<(i64, i64), Option<u32>> = HashMap::new();
-                    for &row in rows {
-                        let key = point_cell_key(&bboxes[row as usize], pitch);
-                        match cells.entry(key) {
-                            std::collections::hash_map::Entry::Vacant(slot) => {
-                                slot.insert((assigned[row as usize] == UNASSIGNED).then_some(row));
-                            }
-                            std::collections::hash_map::Entry::Occupied(mut slot) => {
-                                if assigned[row as usize] != UNASSIGNED {
-                                    slot.insert(None);
-                                } else if let Some(current) = *slot.get() {
-                                    if rank(row) > rank(current) {
-                                        slot.insert(Some(row));
-                                    }
-                                }
-                            }
+                    // Within a cell: rows placed at coarser levels first, then
+                    // this level's candidates from highest priority down.
+                    let mut keyed: Vec<_> = rows
+                        .iter()
+                        .map(|&row| {
+                            let i = row as usize;
+                            let candidate = assigned[i] == level;
+                            let rank = candidate.then(|| {
+                                Reverse(priority(
+                                    &bboxes[i],
+                                    sort_ranks.get(i).copied().unwrap_or(0),
+                                    row,
+                                ))
+                            });
+                            (point_cell_key(&bboxes[i], pitch), rank, row)
+                        })
+                        .collect();
+                    keyed.sort_unstable();
+                    let mut losers = Vec::new();
+                    let mut cell = None;
+                    let mut held = 0;
+                    for (key, rank, row) in keyed {
+                        if cell != Some(key) {
+                            cell = Some(key);
+                            held = 0;
+                        }
+                        if rank.is_some() && held >= capacity {
+                            losers.push(row);
+                        } else {
+                            held += 1;
                         }
                     }
-                    cells.into_values().flatten().collect()
+                    losers
                 })
                 .collect();
-            for row in winners.into_iter().flatten() {
-                assigned[row as usize] = level_i as u16;
-                remaining_nonempty -= 1;
+            for row in deferred.into_iter().flatten() {
+                assigned[row as usize] = level + 1;
             }
-        }
-    }
-    for level in &mut assigned {
-        if *level == UNASSIGNED {
-            *level = last_level;
         }
     }
     assigned
@@ -2171,17 +2231,16 @@ fn assign_levels(
         return Ok(min_visible);
     }
 
-    // The partition target sets the average nonempty point rows per hash
-    // bucket, bounding the cell maps built at once on large inputs.
-    const TARGET_POINT_ROWS_PER_PARTITION: usize = 1_000_000;
-    Ok(assign_points(
+    Ok(thin_cells(
         bboxes,
         kinds,
+        |kind| kind == GeomKind::Point,
         resolutions,
         point_thinning_factor,
+        1,
         sort_ranks,
         min_visible,
-        TARGET_POINT_ROWS_PER_PARTITION,
+        TARGET_ROWS_PER_PARTITION,
     ))
 }
 
@@ -2473,6 +2532,8 @@ mod tests {
         assert_eq!(cli.args.point_thinning_factor, 4.0);
         assert_eq!(cli.args.line_visibility_factor, 4.0);
         assert_eq!(cli.args.polygon_visibility_factor, 4.0);
+        assert_eq!(cli.args.line_thinning_factor, 4.0);
+        assert_eq!(cli.args.polygon_thinning_factor, 4.0);
         assert_eq!(cli.args.row_group_size, 262_144);
         assert_eq!(cli.args.zstd_level, 9);
         assert_eq!(cli.args.page_row_count, 1024);
@@ -2746,9 +2807,21 @@ mod tests {
             &ranks,
         )
         .unwrap();
+        // Entry levels as `assign_levels` derives them: points from level 0,
+        // the empty row and the short line at their visibility level.
         let mut initial = vec![0; bboxes.len()];
-        *initial.last_mut().unwrap() = *expected.last().unwrap();
-        let actual = assign_points(&bboxes, &kinds, &resolutions, 1.0, &ranks, initial, 8);
+        initial[bboxes.len() - 2..].copy_from_slice(&expected[bboxes.len() - 2..]);
+        let actual = thin_cells(
+            &bboxes,
+            &kinds,
+            |kind| kind == GeomKind::Point,
+            &resolutions,
+            1.0,
+            1,
+            &ranks,
+            initial,
+            8,
+        );
         assert_eq!(actual, expected);
     }
 
@@ -2874,6 +2947,51 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn thin_cells_defers_lowest_priority_beyond_cell_capacity() {
+        // Five polygons, growing left to right, in one level-0 cell that holds
+        // two: the two largest stay. Level 1 splits the cell at x = 50. The
+        // left half takes both of its candidates; the right half is already
+        // full with the level-0 pair, so its third polygon waits for level 2.
+        let bboxes: Vec<_> = (1..=5)
+            .map(|size| {
+                let x = size as f64 * 20.0 - 10.0;
+                bb(x - size as f64, 50.0, x + size as f64, 50.0)
+            })
+            .collect();
+        let kinds = vec![GeomKind::Polygon; 5];
+        let thin = |ranks: &[u64]| {
+            thin_cells(
+                &bboxes,
+                &kinds,
+                |kind| kind == GeomKind::Polygon,
+                &[100.0, 50.0, 1.0],
+                1.0,
+                2,
+                ranks,
+                vec![0; 5],
+                8,
+            )
+        };
+        assert_eq!(thin(&[]), vec![1, 1, 2, 0, 0]);
+        // A priority column outranks size.
+        assert_eq!(thin(&[9, 8, 1, 1, 1]), vec![0, 0, 2, 1, 1]);
+        // Rows of other kinds neither compete nor occupy slots.
+        let lines = vec![GeomKind::Line; 5];
+        let untouched = thin_cells(
+            &bboxes,
+            &lines,
+            |kind| kind == GeomKind::Polygon,
+            &[100.0, 1.0],
+            1.0,
+            2,
+            &[],
+            vec![0; 5],
+            8,
+        );
+        assert_eq!(untouched, vec![0; 5]);
     }
 
     #[test]
