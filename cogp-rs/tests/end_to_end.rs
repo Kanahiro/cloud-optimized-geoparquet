@@ -1239,7 +1239,7 @@ fn preserves_null_empty_duplicate_rows_and_crs_metadata() {
         )))
     );
     assert_eq!(result["columns"]["geometry"]["future"], "preserve");
-    assert!(result["lod"].get("version").is_none());
+    assert_eq!(result["lod"]["version"], cogp::meta::LOD_VERSION);
     assert_ne!(result["lod"]["levels"][0]["resolution"], 42);
     let overview_column = result["lod"]["overviews"]["column"]
         .as_str()

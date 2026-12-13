@@ -7,7 +7,7 @@ point-grid density thinning, extent-based line/polygon visibility, and
 Sort-Tile-Recursive (STR) bbox packing inside each level. `validate` checks the
 structural rules and any declared rendering overviews in [SPEC.md](https://github.com/Kanahiro/cloud-optimized-geoparquet/blob/spec-v2.0.0/SPEC.md).
 
-Implements spec `spec-v2.0.0`.
+Implements spec `2.1.0`, written to `geo.lod.version`. Files without a version are read as `2.0.0`.
 
 ## Install
 
@@ -422,6 +422,8 @@ without `geo.lod` may be valid GeoParquet, but fails this check.
 - in GeoParquet 2.x, every geometry column is a Parquet `GEOMETRY` column;
 - covering paths, when declared, refer to actual columns (missing statistics produce warnings);
 - `geo.lod` metadata is present with a non-empty `levels` array;
+- `geo.lod.version`, when present, has a supported major number (a missing
+  version produces a warning);
 - `row_group_end` values are non-decreasing and end at `num_row_groups - 1`;
 - `resolution` values are positive, finite, and strictly decreasing;
 - when overviews are declared: the column exists and differs from the primary

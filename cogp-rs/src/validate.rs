@@ -127,6 +127,9 @@ pub fn check(path: &Path) -> Result<Report> {
             if let Err(e) = lod.validate(num_rgs) {
                 errors.push(e.to_string());
             }
+            if lod.version.is_none() {
+                warnings.push("geo.lod.version is missing; reading the file as 2.0.0".into());
+            }
             if file_meta.num_rows() == 0 {
                 errors.push("empty files must omit geo.lod".into());
             }

@@ -33,7 +33,7 @@ use tempfile::NamedTempFile;
 use crate::geoarrow_wkb;
 use crate::meta::{
     ensure_planar_geometry, geometry_family, BboxCovering, Covering, GeoMeta, GeometryFamily,
-    Level, LodMeta, OverviewLod, OverviewsMeta, GEOARROW_ENCODING, GEO_METADATA_KEY,
+    Level, LodMeta, OverviewLod, OverviewsMeta, GEOARROW_ENCODING, GEO_METADATA_KEY, LOD_VERSION,
     OVERVIEWS_COLUMN,
 };
 use crate::parallel_writer::ParallelWriter;
@@ -936,6 +936,7 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         .map_err(|e| anyhow!("batch producer panicked: {:?}", e))??;
 
     let lod_meta = LodMeta {
+        version: Some(LOD_VERSION.to_string()),
         levels: levels_meta,
         overviews: (!overview_plan.is_empty()).then(|| OverviewsMeta {
             column: overview_column,

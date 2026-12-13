@@ -48,3 +48,11 @@ test('unknown overview encoding keeps common boundaries and opaque fields', () =
   overviews.lods.all.level_indices = [0,1];
   assert.throws(() => parseLodMeta(JSON.stringify({levels,overviews}),3), /every level/);
 });
+test('version gates on the major number and may be absent', () => {
+  for (const version of [undefined, '2.0.0', '2.1.0', '2.99.0']) {
+    assert.equal(parseLodMeta(JSON.stringify({ version, levels }), 3).version, version);
+  }
+  for (const version of ['3.0.0', '1.0.0', '2.1', 'x', 2, null]) {
+    assert.throws(() => parseLodMeta(JSON.stringify({ version, levels }), 3), /version/);
+  }
+});

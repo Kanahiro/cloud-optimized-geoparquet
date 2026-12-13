@@ -36,6 +36,8 @@ export function supportedOverviews(value: OverviewsMetadata | undefined): Suppor
 
 /** The `geo.lod` object: feature-selection levels plus optional overviews. */
 export interface LodMeta {
+  /** Absent in files written before the field existed, which follow 2.0.0. */
+  version?: string;
   levels: Level[];
   overviews?: OverviewsMetadata;
   [extra: string]: unknown;
@@ -69,9 +71,20 @@ export interface GeoMeta {
   [extra: string]: unknown;
 }
 
+/** Major version of the LoD extension this reader implements. */
+const LOD_MAJOR_VERSION = 2;
+
 export function parseLodMeta(json: string, numRowGroups?: number): LodMeta {
   const parsed = JSON.parse(json) as LodMeta;
   if (!parsed || typeof parsed !== 'object') throw new Error('geo.lod must be an object');
+  if (parsed.version !== undefined) {
+    // A later major version may change what the levels mean.
+    const major = typeof parsed.version === 'string' ? /^(\d+)\.\d+\.\d+$/.exec(parsed.version)?.[1] : undefined;
+    if (major === undefined) throw new Error('geo.lod: version must be MAJOR.MINOR.PATCH');
+    if (Number(major) !== LOD_MAJOR_VERSION) {
+      throw new Error(`geo.lod: unsupported version ${parsed.version} (this reader implements ${LOD_MAJOR_VERSION}.x)`);
+    }
+  }
   if (!Array.isArray(parsed.levels) || parsed.levels.length === 0) {
     throw new Error('geo.lod: levels must be a non-empty array');
   }
