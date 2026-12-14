@@ -16,7 +16,7 @@ import { snappyUncompress } from './snappy.js'
  * @param {ColumnDecoder} columnDecoder
  * @returns {DataPage} definition levels, repetition levels, and array of values
  */
-export function readDataPage(bytes, daph, { type, element, schemaPath }) {
+export function readDataPage(bytes, daph, { type, element, schemaPath, flatFixedLenByteArray }) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   const reader = { view, offset: 0 }
   /** @type {DecodedArray} */
@@ -51,7 +51,8 @@ export function readDataPage(bytes, daph, { type, element, schemaPath }) {
       dataPage = new Uint8Array(nValues) // nValue zeroes
     }
   } else if (daph.encoding === 'BYTE_STREAM_SPLIT') {
-    dataPage = byteStreamSplit(reader, nValues, type, element.type_length)
+    // COGP local change: flatFixedLenByteArray
+    dataPage = byteStreamSplit(reader, nValues, type, element.type_length, flatBytes(element, flatFixedLenByteArray))
   } else if (daph.encoding === 'DELTA_BINARY_PACKED') {
     const int32 = type === 'INT32'
     dataPage = int32 ? new Int32Array(nValues) : new BigInt64Array(nValues)
@@ -70,13 +71,13 @@ export function readDataPage(bytes, daph, { type, element, schemaPath }) {
  * @param {DataReader} reader data view for the page
  * @param {DataPageHeader} daph data page header
  * @param {SchemaTree[]} schemaPath
- * @returns {any[]} repetition levels and number of bytes read
+ * @returns {number[] | Uint8Array} repetition levels and number of bytes read
  */
 function readRepetitionLevels(reader, daph, schemaPath) {
   if (schemaPath.length > 1) {
     const maxRepetitionLevel = getMaxRepetitionLevel(schemaPath)
     if (maxRepetitionLevel) {
-      const values = new Array(daph.num_values)
+      const values = levelArray(daph.num_values, maxRepetitionLevel)
       readRleBitPackedHybrid(reader, bitWidth(maxRepetitionLevel), values)
       return values
     }
@@ -88,23 +89,34 @@ function readRepetitionLevels(reader, daph, schemaPath) {
  * @param {DataReader} reader data view for the page
  * @param {DataPageHeader} daph data page header
  * @param {SchemaTree[]} schemaPath
- * @returns {{ definitionLevels: number[], numNulls: number }} definition levels
+ * @returns {{ definitionLevels: number[] | Uint8Array, numNulls: number }} definition levels
  */
 function readDefinitionLevels(reader, daph, schemaPath) {
   const maxDefinitionLevel = getMaxDefinitionLevel(schemaPath)
   if (!maxDefinitionLevel) return { definitionLevels: [], numNulls: 0 }
 
-  const definitionLevels = new Array(daph.num_values)
+  const definitionLevels = levelArray(daph.num_values, maxDefinitionLevel)
   readRleBitPackedHybrid(reader, bitWidth(maxDefinitionLevel), definitionLevels)
 
   // count nulls
   let numNulls = daph.num_values
-  for (const def of definitionLevels) {
-    if (def === maxDefinitionLevel) numNulls--
+  for (let i = 0; i < definitionLevels.length; i++) {
+    if (definitionLevels[i] === maxDefinitionLevel) numNulls--
   }
-  if (numNulls === 0) definitionLevels.length = 0
 
-  return { definitionLevels, numNulls }
+  return { definitionLevels: numNulls ? definitionLevels : [], numNulls }
+}
+
+/**
+ * COGP local change (see ../README.md): levels are kept in a Uint8Array
+ * instead of an Array of numbers whenever they fit in a byte.
+ *
+ * @param {number} count
+ * @param {number} maxLevel
+ * @returns {number[] | Uint8Array}
+ */
+function levelArray(count, maxLevel) {
+  return maxLevel < 256 ? new Uint8Array(count) : new Array(count)
 }
 
 /**
@@ -146,7 +158,7 @@ export function decompressPage(compressedBytes, uncompressed_page_size, codec, c
 export function readDataPageV2(compressedBytes, ph, columnDecoder) {
   const view = new DataView(compressedBytes.buffer, compressedBytes.byteOffset, compressedBytes.byteLength)
   const reader = { view, offset: 0 }
-  const { type, element, schemaPath, codec, compressors } = columnDecoder
+  const { type, element, schemaPath, codec, compressors, flatFixedLenByteArray } = columnDecoder
   const daph2 = ph.data_page_header_v2
   if (!daph2) throw new Error('parquet data page header v2 is undefined')
 
@@ -196,7 +208,8 @@ export function readDataPageV2(compressedBytes, ph, columnDecoder) {
     dataPage = new Array(nValues)
     deltaByteArray(pageReader, nValues, dataPage)
   } else if (daph2.encoding === 'BYTE_STREAM_SPLIT') {
-    dataPage = byteStreamSplit(pageReader, nValues, type, element.type_length)
+    // COGP local change: flatFixedLenByteArray
+    dataPage = byteStreamSplit(pageReader, nValues, type, element.type_length, flatBytes(element, flatFixedLenByteArray))
   } else {
     throw new Error(`parquet unsupported encoding: ${daph2.encoding}`)
   }
@@ -208,13 +221,13 @@ export function readDataPageV2(compressedBytes, ph, columnDecoder) {
  * @param {DataReader} reader
  * @param {DataPageHeaderV2} daph2 data page header v2
  * @param {SchemaTree[]} schemaPath
- * @returns {any[]} repetition levels
+ * @returns {number[] | Uint8Array} repetition levels
  */
 function readRepetitionLevelsV2(reader, daph2, schemaPath) {
   const maxRepetitionLevel = getMaxRepetitionLevel(schemaPath)
   if (!maxRepetitionLevel) return []
 
-  const values = new Array(daph2.num_values)
+  const values = levelArray(daph2.num_values, maxRepetitionLevel)
   readRleBitPackedHybrid(reader, bitWidth(maxRepetitionLevel), values, daph2.repetition_levels_byte_length)
   return values
 }
@@ -223,13 +236,13 @@ function readRepetitionLevelsV2(reader, daph2, schemaPath) {
  * @param {DataReader} reader
  * @param {DataPageHeaderV2} daph2 data page header v2
  * @param {SchemaTree[]} schemaPath
- * @returns {number[] | undefined} definition levels
+ * @returns {number[] | Uint8Array | undefined} definition levels
  */
 function readDefinitionLevelsV2(reader, daph2, schemaPath) {
   const maxDefinitionLevel = getMaxDefinitionLevel(schemaPath)
   if (maxDefinitionLevel) {
     // V2 we know the length
-    const values = new Array(daph2.num_values)
+    const values = levelArray(daph2.num_values, maxDefinitionLevel)
     readRleBitPackedHybrid(reader, bitWidth(maxDefinitionLevel), values, daph2.definition_levels_byte_length)
     return values
   }
@@ -243,4 +256,18 @@ function readDefinitionLevelsV2(reader, daph2, schemaPath) {
  */
 function bitWidth(value) {
   return 32 - Math.clz32(value)
+}
+
+/**
+ * COGP local change (see ../README.md): whether byte-stream-split values of a
+ * fixed-length column are returned as their contiguous bytes. Only columns
+ * without a logical or converted type qualify, because type conversion
+ * expects one Uint8Array per value.
+ *
+ * @param {import('../src/types.js').SchemaElement} element
+ * @param {boolean | undefined} flatFixedLenByteArray
+ * @returns {boolean}
+ */
+function flatBytes(element, flatFixedLenByteArray) {
+  return !!flatFixedLenByteArray && !element.converted_type && !element.logical_type
 }

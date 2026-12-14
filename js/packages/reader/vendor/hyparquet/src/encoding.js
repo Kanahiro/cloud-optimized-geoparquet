@@ -54,6 +54,11 @@ function readRle(reader, count, bitWidth, output, seen) {
   // assert(value < 1 << bitWidth)
 
   // repeat value count times
+  if (output instanceof Uint8Array) {
+    // COGP local change (see ../README.md): levels in a Uint8Array are filled natively
+    output.fill(value, seen, seen + count)
+    return
+  }
   for (let i = 0; i < count; i++) {
     output[seen + i] = value
   }
@@ -110,26 +115,35 @@ function readBitPacked(reader, header, bitWidth, output, seen) {
 }
 
 /**
+ * COGP local change (see ../README.md): the streams are read through a
+ * Uint8Array instead of one DataView call per byte, and `flat` returns
+ * FIXED_LEN_BYTE_ARRAY values as their contiguous bytes instead of one
+ * Uint8Array per value.
+ *
  * @param {DataReader} reader
  * @param {number} count
  * @param {ParquetType} type
  * @param {number | undefined} typeLength
+ * @param {boolean} [flat] return FIXED_LEN_BYTE_ARRAY values as one Uint8Array of count * typeLength bytes
  * @returns {DecodedArray}
  */
-export function byteStreamSplit(reader, count, type, typeLength) {
+export function byteStreamSplit(reader, count, type, typeLength, flat) {
   const width = byteWidth(type, typeLength)
   const bytes = new Uint8Array(count * width)
-  for (let b = 0; b < width; b++) {
-    for (let i = 0; i < count; i++) {
-      bytes[i * width + b] = reader.view.getUint8(reader.offset++)
-    }
+  const { view } = reader
+  if (reader.offset + count * width > view.byteLength) throw new RangeError('parquet byte_stream_split page is truncated')
+  const streams = new Uint8Array(view.buffer, view.byteOffset + reader.offset, count * width)
+  for (let b = 0, s = 0; b < width; b++) {
+    for (let o = b; s < (b + 1) * count; s++, o += width) bytes[o] = streams[s]
   }
+  reader.offset += count * width
   // interpret bytes as typed array
   if (type === 'FLOAT') return new Float32Array(bytes.buffer)
   else if (type === 'DOUBLE') return new Float64Array(bytes.buffer)
   else if (type === 'INT32') return new Int32Array(bytes.buffer)
   else if (type === 'INT64') return new BigInt64Array(bytes.buffer)
   else if (type === 'FIXED_LEN_BYTE_ARRAY') {
+    if (flat) return bytes
     // split into arrays of typeLength
     const split = new Array(count)
     for (let i = 0; i < count; i++) {
