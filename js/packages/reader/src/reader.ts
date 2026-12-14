@@ -21,6 +21,9 @@ import {
 } from './coalescing-buffer.js';
 import {
   appendGeoArrowLeaves,
+  appendProgressiveLeaves,
+  vertexTriples,
+  type ProgressiveLeaves,
   appendWkb,
   geoArrowLayout,
   GeometryBuilder,
@@ -31,6 +34,7 @@ import { selectLevelByResolution } from './level.js';
 import {
   type BboxCovering,
   extractGeoMeta,
+  lodChain,
   lodForLevel,
   supportedOverviews,
   type SupportedOverviewsMetadata,
@@ -349,8 +353,10 @@ export class CogpReader {
     const lodMetadata = useOverview
       ? this.overviews!.lods[lod!]!
       : undefined;
-    const overviewMetadata = useOverview
-      ? this.projectedMetadata(lod!)
+    // A progressive LoD is decoded together with the LoDs it refines.
+    const lods = useOverview ? lodChain(this.overviews!, lod!) : undefined;
+    const overviewMetadata = lods
+      ? this.projectedMetadata(lods)
       : this.metadata;
     const bbox = normalizeBbox(opts.bbox);
     const rgs = this.candidateRowGroups(maxLevel, bbox);
@@ -382,7 +388,7 @@ export class CogpReader {
       projectedMetadata,
       maxRows,
       bbox,
-      wantsGeometry ? lod : undefined,
+      wantsGeometry ? lods : undefined,
       wantsGeometry ? lodMetadata : undefined,
       opts.signal,
     );
@@ -486,7 +492,7 @@ export class CogpReader {
     metadata: FullFileMetadata,
     maxRows: number | undefined,
     bbox?: Bbox,
-    lod?: string,
+    lods?: string[],
     lodMetadata?: OverviewLod,
     signal?: AbortSignal,
   ): Promise<RunData[]> {
@@ -516,12 +522,12 @@ export class CogpReader {
         selected.push(truncated);
         remaining -= truncated.rows.length;
       }
-      const readsOverview = lod !== undefined && lodMetadata !== undefined;
+      const readsOverview = lods !== undefined && lodMetadata !== undefined;
       const chunkColumns = readsOverview ? columns.filter(column => column !== this.overviewColumn) : columns;
       return await all(selected.map(async (plan): Promise<RunData> => {
         const [chunks, appendOverview] = await Promise.all([
           this.readColumnChunks(file, metadata, plan.rowStart, plan.rowEnd, chunkColumns, plan.pagePlan),
-          readsOverview ? this.readGeoArrowLeaves(file, metadata, plan.rowStart, plan.rowEnd, lod,
+          readsOverview ? this.readGeoArrowLeaves(file, metadata, plan.rowStart, plan.rowEnd, lods,
             lodMetadata, plan.rows, plan.pagePlan) : undefined,
         ]);
         throwIfAborted(signal);
@@ -675,55 +681,72 @@ export class CogpReader {
     metadata: FullFileMetadata,
     rowStart: number,
     rowEnd: number,
-    lod: string,
+    lods: string[],
     lodMetadata: OverviewLod,
     rowIndexes: number[],
     pagePlan?: PageIndexPlan,
   ): Promise<(builder: GeometryBuilder, count: number) => void> {
     const { type, depth } = geoArrowLayout(lodMetadata.geometry_type);
-    const views: Array<{ rowStart: number; rowEnd: number; x: LevelLeaf; y: LevelLeaf; maxDefinitionLevel: number }> = [];
-    const onColumnView = ({ view }: { view: ParquetColumnView }) => {
-      let x: ParquetColumnLeaf | undefined;
-      let y: ParquetColumnLeaf | undefined;
-      for (const leaf of view.leaves) {
-        if (leaf.pathInSchema[1] !== lod) continue;
-        if (leaf.pathInSchema.at(-1) === 'x') x = leaf;
-        else if (leaf.pathInSchema.at(-1) === 'y') y = leaf;
-      }
-      // The physical schema was validated when the reader was opened.
-      if (!x || !y) throw new Error(`selected overview LoD \`${lod}\` has no x/y leaves`);
-      const maxDefinitionLevel = getMaxDefinitionLevel(x.schemaPath);
-      if (maxDefinitionLevel !== getMaxDefinitionLevel(y.schemaPath)) {
-        throw new Error('quantized_geoarrow overview has mismatched XY topology');
-      }
-      views.push({ rowStart: view.rowStart, rowEnd: view.rowEnd, x, y, maxDefinitionLevel });
-    };
-    await parquetRead({
-      file: file as never,
-      metadata: metadata as never,
-      rowStart,
-      rowEnd,
-      columns: [this.overviewColumn!],
-      compressors: this.compressors,
-      // The predicate belongs to planning only; passing it here reads bbox values.
-      ...pagePlan,
-      usePageIndex: false,
-      useOffsetIndex: true,
-      onColumnView,
-    });
-    views.sort((a, b) => a.rowStart - b.rowStart);
+    const progressive = this.overviews!.encoding === 'progressive_geoarrow';
+    type Leaves = ProgressiveLeaves & { x: LevelLeaf; y: LevelLeaf };
+    const levels = this.geo.lod.levels;
+    // Each LoD is planned on its own: hyparquet merges row ranges that share
+    // a page in any column of a read, and a coarse LoD has few pages, so one
+    // read of the chain would fetch whole spans of rows from every LoD.
+    const views = await Promise.all(lods.map(async (lod) => {
+      const found: Array<{ rowStart: number; rowEnd: number; leaves: Leaves }> = [];
+      // A LoD is null, and its chunks left out, past its boundary.
+      const boundary = Math.max(...this.overviews!.lods[lod]!.level_indices.map(index => levels[index]!.row_group_end));
+      const lodEnd = Math.min(rowEnd, this.rowOffsets[boundary]! + Number(this.metadata.row_groups[boundary]!.num_rows));
+      if (rowStart >= lodEnd) return found;
+      await parquetRead({
+        file: file as never,
+        metadata: (lods.length > 1 ? projectOverviewMetadata(metadata, [lod], this.overviewColumn!) : metadata) as never,
+        rowStart,
+        rowEnd: lodEnd,
+        columns: [this.overviewColumn!],
+        compressors: this.compressors,
+        // The predicate belongs to planning only; passing it here reads bbox values.
+        ...pagePlan,
+        usePageIndex: false,
+        useOffsetIndex: true,
+        // Vertices arrive as contiguous bytes instead of one array per vertex.
+        flatFixedLenByteArray: progressive,
+        onColumnView: ({ view }: { view: ParquetColumnView }) => {
+          // A progressive vertex is one leaf; quantized x and y are two.
+          const vertices = progressive ? view.leaves[0] : undefined;
+          const x = vertices
+            ? { ...vertices, pages: vertices.pages.map(page => ({ ...page, values: vertexTriples(page.values) })) }
+            : view.leaves.find(leaf => leaf.pathInSchema.at(-1) === 'x');
+          const y = vertices ? x : view.leaves.find(leaf => leaf.pathInSchema.at(-1) === 'y');
+          // The physical schema was validated when the reader was opened.
+          if (!x || !y) throw new Error(`selected overview LoD \`${lod}\` has no leaves`);
+          const maxDefinitionLevel = getMaxDefinitionLevel(x.schemaPath);
+          if (maxDefinitionLevel !== getMaxDefinitionLevel(y.schemaPath)) {
+            throw new Error('quantized_geoarrow overview has mismatched XY topology');
+          }
+          found.push({ rowStart: view.rowStart, rowEnd: view.rowEnd, leaves: { vertices: x, x, y, maxDefinitionLevel } });
+        },
+      });
+      return found.sort((a, b) => a.rowStart - b.rowStart);
+    }));
 
     return (builder, count) => {
-      // Selected rows are sorted, so the owning view only moves forward.
-      let v = 0;
+      // Selected rows are sorted, so the owning view of each LoD only moves forward.
+      const at = views.map(() => 0);
+      const chain: (Leaves | undefined)[] = [];
       for (let k = 0; k < count; k++) {
         const row = rowStart + rowIndexes[k]!;
-        while (v < views.length && views[v]!.rowEnd <= row) v++;
-        const view = views[v];
-        if (!view || view.rowStart > row) {
-          throw new Error(`selected overview LoD \`${lod}\` is missing row ${row}`);
+        for (let i = 0; i < views.length; i++) {
+          const list = views[i]!;
+          while (at[i]! < list.length && list[at[i]!]!.rowEnd <= row) at[i]!++;
+          const view = list[at[i]!];
+          chain[i] = view && view.rowStart <= row ? view.leaves : undefined;
         }
-        appendGeoArrowLeaves(builder, type, depth, view.x, view.y, view.maxDefinitionLevel, row);
+        const wanted = chain[chain.length - 1];
+        if (!wanted) throw new Error(`selected overview LoD \`${lods.at(-1)}\` is missing row ${row}`);
+        if (progressive) appendProgressiveLeaves(builder, type, depth, chain, row);
+        else appendGeoArrowLeaves(builder, type, depth, wanted.x, wanted.y, wanted.maxDefinitionLevel, row);
       }
     };
   }
@@ -754,14 +777,19 @@ export class CogpReader {
     return n;
   }
 
-  private projectedMetadata(lod: string): FullFileMetadata {
+  private projectedMetadata(lods: string[]): FullFileMetadata {
+    // The wanted LoD identifies its whole chain.
+    const lod = lods.at(-1)!;
     const cached = this.overviewMetadataCache.get(lod);
     if (cached) {
       this.overviewMetadataCache.delete(lod);
       this.overviewMetadataCache.set(lod, cached);
       return cached;
     }
-    const projected = projectOverviewMetadata(this.metadata, lod, this.overviewColumn!);
+    const levels = this.geo.lod.levels;
+    const boundaries = lods.map(name => Math.max(
+      ...this.overviews!.lods[name]!.level_indices.map(index => levels[index]!.row_group_end)));
+    const projected = projectOverviewMetadata(this.metadata, lods, this.overviewColumn!, boundaries);
     this.overviewMetadataCache.set(lod, projected);
     if (this.overviewMetadataCache.size > 2) {
       const oldest = this.overviewMetadataCache.keys().next().value as string | undefined;

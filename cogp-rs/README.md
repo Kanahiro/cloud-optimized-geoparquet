@@ -55,6 +55,17 @@ level metadata and the overview column reference, then reports that the overview
 representation was not validated. The `Reader` opens such files, and
 `has_overviews()` returns `false` so callers render primary WKB.
 
+`--overview-encoding progressive` writes
+[`progressive_geoarrow`](https://github.com/Kanahiro/cloud-optimized-geoparquet/blob/main/encodings/progressive-geoarrow.md)
+instead: one vertex hierarchy per feature on the grid of the finest level, each
+LoD holding only the vertices it adds to the LoD before it. No vertex is stored
+twice, so the overviews are a fraction of the size, and a reader that holds a
+coarse level fetches only the additions to refine it. A reader that starts at a
+fine level fetches every LoD up to it, which costs more requests and bytes than
+one `quantized_geoarrow` LoD. The validator decodes every chain and checks the
+geometry of each level. The Rust `Reader` does not decode this encoding yet and
+reports `has_overviews() == false`; `@cogp/reader` reads it.
+
 `--simplification-tolerance-factor` defaults to 0.25 and multiplies each CRS-unit
 resolution. Lower values retain more detail and use a finer quantization grid,
 at the cost of larger overviews. Polygons are valid by construction: they are
@@ -132,6 +143,9 @@ Other options:
   default when transfer size and selective reads matter more than write time.
 - `--simplification-tolerance-factor` (default `0.25`) — overview simplification
   tolerance and quantization grid, in multiples of each level's resolution.
+- `--overview-encoding` (default `quantized`) — `quantized` writes one complete
+  geometry per level; `progressive` writes each level as the vertices it adds
+  to the level before it. See [Rendering overviews](#rendering-overviews).
 - `--min-part-size-factor` (default `1`) — minimum overview part size, in
   multiples of each level's resolution. Polygon parts and holes whose area is
   below this length squared, and line parts shorter than it, are omitted from

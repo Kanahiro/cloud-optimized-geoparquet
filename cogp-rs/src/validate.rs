@@ -8,6 +8,7 @@ use parquet::basic::LogicalType;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::statistics::Statistics;
 use rayon::prelude::*;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::Path;
 
@@ -15,6 +16,7 @@ use crate::meta::{
     ensure_planar_geometry, geometry_family, GeoMeta, GeometryFamily, LodMeta, OverviewsMeta,
     GEO_METADATA_KEY,
 };
+use crate::overview_validation::{refine_progressive, validate_progressive, ProgressiveRow};
 
 /// Outcome of validating one file.
 #[derive(Debug, Default)]
@@ -152,7 +154,8 @@ pub fn check(path: &Path) -> Result<Report> {
 
     if let Some(overviews) = geo.lod.as_ref().and_then(|lod| lod.overviews.as_ref()) {
         report.overview_encoding = Some(overviews.encoding.clone());
-        report.overviews_validated = overviews.is_supported();
+        let validated = overviews.is_supported() || overviews.is_progressive();
+        report.overviews_validated = validated;
         if overviews.column == primary {
             errors.push("overview column must differ from primary geometry".into());
         }
@@ -167,7 +170,7 @@ pub fn check(path: &Path) -> Result<Report> {
                 overviews.column
             ));
         }
-        if overviews.is_supported() {
+        if validated {
             if !matches!(
                 geometry_family(&primary_col.geometry_types),
                 Some(GeometryFamily::Line | GeometryFamily::Polygon)
@@ -262,7 +265,7 @@ pub fn check(path: &Path) -> Result<Report> {
             && lod
                 .overviews
                 .as_ref()
-                .is_some_and(OverviewsMeta::is_supported)
+                .is_some_and(|overviews| overviews.is_supported() || overviews.is_progressive())
     }) {
         if let Err(error) = validate_lod_coverage(
             path,
@@ -344,7 +347,10 @@ fn validate_row_group(
             .and_then(|array| array.as_any().downcast_ref::<StructArray>())
             .context("missing overviews while checking LoD coverage")?;
         anyhow::ensure!(root.null_count() == 0, "null overview root");
-        for (lod, lod_metadata) in &overviews.lods {
+        // Progressive LoDs refine the rows their base decoded to.
+        let mut decoded: BTreeMap<&str, Vec<ProgressiveRow>> = BTreeMap::new();
+        for lod in overviews.chain_order() {
+            let lod_metadata = &overviews.lods[lod];
             let boundary = lod_meta
                 .lod_row_group_end(lod)
                 .context("validated overview LoD is not referenced by a level")?;
@@ -370,6 +376,27 @@ fn validate_row_group(
                 continue;
             }
             let quantization = lod_metadata.quantization()?;
+            if overviews.is_progressive() {
+                let polygon = family == GeometryFamily::Polygon;
+                // ponytail: one copy of the batch per LoD; refine in place
+                // along each chain if validation memory ever matters.
+                let mut rows = lod_metadata
+                    .base()
+                    .and_then(|base| decoded.get(base).cloned())
+                    .unwrap_or_else(|| vec![ProgressiveRow::new(); batch.num_rows()]);
+                for (row, geometry) in rows.iter_mut().enumerate() {
+                    refine_progressive(geometry, values.as_ref(), row, polygon)
+                        .and_then(|changed| {
+                            if changed {
+                                validate_progressive(geometry, polygon, &quantization)?;
+                            }
+                            Ok(())
+                        })
+                        .with_context(|| format!("row group {group}, row {row}, LoD {lod}"))?;
+                }
+                decoded.insert(lod, rows);
+                continue;
+            }
             let kind = match quantization.geometry_type.as_str() {
                 "LineString" => 2,
                 "Polygon" => 3,
@@ -444,12 +471,18 @@ pub(crate) fn validate_overviews_schema(
                 break;
             }
         }
-        valid &= matches!(data_type, DataType::Struct(axes)
-            if axes.len() == 2 && ["x", "y"].iter().zip(axes.iter()).all(|(name, axis)|
-                axis.name() == name && axis.data_type() == &DataType::Int32 && !axis.is_nullable()));
+        let element = if overviews.is_progressive() {
+            valid &= data_type == &DataType::FixedSizeBinary(12);
+            "12-byte values"
+        } else {
+            valid &= matches!(data_type, DataType::Struct(axes)
+                if axes.len() == 2 && ["x", "y"].iter().zip(axes.iter()).all(|(name, axis)|
+                    axis.name() == name && axis.data_type() == &DataType::Int32 && !axis.is_nullable()));
+            "struct<x: int32, y: int32>"
+        };
         if !valid {
             errors.push(format!(
-                "`{column}.{name}` must be a nullable {depth}-level list of non-null struct<x: int32, y: int32>"
+                "`{column}.{name}` must be a nullable {depth}-level list of non-null {element}"
             ));
         }
     }

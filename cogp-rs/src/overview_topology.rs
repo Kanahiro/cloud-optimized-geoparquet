@@ -107,7 +107,7 @@ fn winding(ring: &[Point], p: Point) -> Option<i32> {
     Some(winding)
 }
 
-fn area2(ring: &[Point]) -> i128 {
+pub(crate) fn area2(ring: &[Point]) -> i128 {
     let origin = ring[0];
     (1..ring.len().saturating_sub(1))
         .map(|index| cross(origin, ring[index], ring[index + 1]))
@@ -122,7 +122,7 @@ fn bounds(points: impl IntoIterator<Item = Point>) -> AABB<Point> {
     })
 }
 
-fn segment_distance2(p: Point, a: Point, b: Point) -> f64 {
+pub(crate) fn segment_distance2(p: Point, a: Point, b: Point) -> f64 {
     let (dx, dy) = ((b[0] - a[0]) as f64, (b[1] - a[1]) as f64);
     let (px, py) = ((p[0] - a[0]) as f64, (p[1] - a[1]) as f64);
     let length2 = dx * dx + dy * dy;
@@ -482,6 +482,10 @@ struct SimplifyState {
 }
 
 impl SimplifyState {
+    fn remove_edge(&mut self, ring: usize, start: usize, a: Point, b: Point) {
+        self.segments.remove(&Segment { a, b, ring, start });
+    }
+
     fn simplify_ring(&mut self, ring_index: usize, ring: &[Point]) -> Vec<bool> {
         let count = ring.len();
         let mut kept = vec![true; count];
@@ -489,27 +493,7 @@ impl SimplifyState {
         if count <= 4 {
             return kept;
         }
-        // Anchors: the first vertex, the vertex farthest from it, and the
-        // vertex farthest from the line through both. They are never
-        // collinear in a valid ring, so the ring cannot collapse.
-        let a = ring[0];
-        let b = (1..count)
-            .max_by_key(|&index| {
-                let (dx, dy) = (
-                    (ring[index][0] - a[0]) as i128,
-                    (ring[index][1] - a[1]) as i128,
-                );
-                dx * dx + dy * dy
-            })
-            .unwrap();
-        let c = (1..count)
-            .max_by_key(|&index| cross(a, ring[b], ring[index]).abs())
-            .unwrap();
-        if cross(a, ring[b], ring[c]) == 0 {
-            return kept;
-        }
-        let mut anchors = vec![0, b.min(c), b.max(c), count];
-        anchors.dedup();
+        let anchors = ring_anchors(ring);
         let point = |index: usize| ring[index % count];
         let mut stack: Vec<(usize, usize)> =
             anchors.windows(2).map(|pair| (pair[0], pair[1])).collect();
@@ -527,9 +511,10 @@ impl SimplifyState {
                     farthest = index;
                 }
             }
-            if distance2 <= self.tolerance2
-                && self.can_shortcut(ring_index, ring, start, end, distance2)
-            {
+            if distance2 <= self.tolerance2 && {
+                let chain: Vec<Point> = (start..=end).map(point).collect();
+                self.can_shortcut(ring_index, count, start, end, &chain, distance2)
+            } {
                 for index in start..end {
                     let removed = Segment {
                         a: point(index),
@@ -561,18 +546,18 @@ impl SimplifyState {
         kept
     }
 
-    /// Whether replacing the chain `start..=end` of a ring with one edge keeps
-    /// the geometry valid. The chain is still the original source chain.
+    /// Whether replacing `chain`, the current vertices `start..=end` of a ring
+    /// of `count` vertices, with one edge keeps the geometry valid. Every
+    /// chain vertex is within `distance2` of that edge.
     fn can_shortcut(
         &self,
         ring_index: usize,
-        ring: &[Point],
+        count: usize,
         start: usize,
         end: usize,
+        chain: &[Point],
         distance2: f64,
     ) -> bool {
-        let count = ring.len();
-        let chain: Vec<Point> = (start..=end).map(|index| ring[index % count]).collect();
         let (from, to) = (chain[0], chain[chain.len() - 1]);
         // The new edge may meet other edges only at its own endpoints.
         for segment in self
@@ -603,12 +588,229 @@ impl SimplifyState {
             {
                 continue;
             }
-            if winding(&chain, vertex.point) != Some(0) {
+            if winding(chain, vertex.point) != Some(0) {
                 return false;
             }
         }
         true
     }
+}
+
+/// A chain of one ring in the Douglas-Peucker recursion, between two vertices
+/// that outlive it. Distances are those of the source chain.
+struct Chain {
+    start: usize,
+    end: usize,
+    farthest: usize,
+    distance2: f64,
+    /// Arena indices of the two halves, split at `farthest`, once needed.
+    halves: Option<[usize; 2]>,
+    /// Whether the chain is already a single edge.
+    shortcut: bool,
+}
+
+impl Chain {
+    fn new(ring: &[Point], start: usize, end: usize) -> Self {
+        let point = |index: usize| ring[index % ring.len()];
+        let (from, to) = (point(start), point(end));
+        let mut farthest = (start + end) / 2;
+        let mut distance2 = 0.0;
+        for index in start + 1..end {
+            let candidate = segment_distance2(point(index), from, to);
+            if candidate > distance2 {
+                distance2 = candidate;
+                farthest = index;
+            }
+        }
+        Self {
+            start,
+            end,
+            farthest,
+            distance2,
+            halves: None,
+            shortcut: end - start < 2,
+        }
+    }
+}
+
+/// [`simplify`] for a ladder of tolerances at once, as one nested hierarchy.
+///
+/// `tolerances` are in grid cells, coarse to fine. `ring_levels` gives, for
+/// each ring in order, the level it first appears at; a hole never precedes
+/// its shell. Rings are rotated to a canonical start vertex. Returns the level
+/// each vertex first appears at, or `tolerances.len()` for a vertex that no
+/// level keeps.
+///
+/// Levels are derived from fine to coarse, each by shortcutting the one before
+/// it. The vertices of a level are therefore a subset of those of every finer
+/// level, and every level is valid. A shortcut is still judged against the
+/// source chain it replaces, so error does not accumulate between levels.
+pub(crate) fn simplify_levels(
+    polygons: &mut Polygons,
+    tolerances: &[f64],
+    ring_levels: &[usize],
+) -> Vec<Vec<usize>> {
+    let mut rings: Vec<&mut Ring> = polygons.iter_mut().flatten().collect();
+    for ring in &mut rings {
+        let start = (0..ring.len())
+            .min_by_key(|&index| ring[index])
+            .unwrap_or(0);
+        ring.rotate_left(start);
+    }
+    let rings: Vec<&[Point]> = rings.iter().map(|ring| ring.as_slice()).collect();
+    let mut state = SimplifyState {
+        segments: RTree::bulk_load(ring_segments(&rings)),
+        vertices: RTree::bulk_load(
+            rings
+                .iter()
+                .enumerate()
+                .flat_map(|(ring, points)| {
+                    points
+                        .iter()
+                        .enumerate()
+                        .map(move |(index, &point)| Vertex { point, ring, index })
+                })
+                .collect(),
+        ),
+        tolerance2: 0.0,
+    };
+    let mut levels: Vec<Vec<usize>> = rings
+        .iter()
+        .zip(ring_levels)
+        .map(|(ring, &level)| vec![level; ring.len()])
+        .collect();
+    // The next current vertex after each vertex; `ring.len()` is the start again.
+    let mut next: Vec<Vec<usize>> = rings
+        .iter()
+        .map(|ring| (1..=ring.len()).collect())
+        .collect();
+    let mut chains: Vec<Vec<Chain>> = rings.iter().map(|_| Vec::new()).collect();
+    let roots: Vec<usize> = rings
+        .iter()
+        .zip(&mut chains)
+        .map(|(ring, chains)| {
+            let anchors = ring_anchors(ring);
+            chains.extend(
+                anchors
+                    .windows(2)
+                    .map(|pair| Chain::new(ring, pair[0], pair[1])),
+            );
+            chains.len()
+        })
+        .collect();
+
+    for level in (0..tolerances.len()).rev() {
+        state.tolerance2 = tolerances[level] * tolerances[level];
+        for (ring_index, ring) in rings.iter().enumerate() {
+            let count = ring.len();
+            let point = |index: usize| ring[index % count];
+            if ring_levels[ring_index] > level {
+                // The ring is absent from this level on; stop it from
+                // blocking the shortcuts of the rings that remain.
+                if ring_levels[ring_index] == level + 1 {
+                    let mut index = 0;
+                    while index < count {
+                        let following = next[ring_index][index];
+                        state.remove_edge(ring_index, index, point(index), point(following));
+                        state.vertices.remove(&Vertex {
+                            point: point(index),
+                            ring: ring_index,
+                            index,
+                        });
+                        index = following;
+                    }
+                }
+                continue;
+            }
+            let mut stack: Vec<usize> = (0..roots[ring_index]).collect();
+            while let Some(chain_index) = stack.pop() {
+                let chain = &chains[ring_index][chain_index];
+                if chain.shortcut {
+                    continue;
+                }
+                let (start, end, farthest, distance2) =
+                    (chain.start, chain.end, chain.farthest, chain.distance2);
+                let mut current = vec![start];
+                let mut points = vec![point(start)];
+                if distance2 <= state.tolerance2 {
+                    while *current.last().unwrap() != end {
+                        current.push(next[ring_index][*current.last().unwrap()]);
+                        points.push(point(*current.last().unwrap()));
+                    }
+                }
+                if distance2 <= state.tolerance2
+                    && state.can_shortcut(ring_index, count, start, end, &points, distance2)
+                {
+                    for pair in current.windows(2) {
+                        state.remove_edge(ring_index, pair[0], point(pair[0]), point(pair[1]));
+                    }
+                    for &index in &current[1..current.len() - 1] {
+                        state.vertices.remove(&Vertex {
+                            point: point(index),
+                            ring: ring_index,
+                            index,
+                        });
+                        levels[ring_index][index] = level + 1;
+                    }
+                    state.segments.insert(Segment {
+                        a: point(start),
+                        b: point(end),
+                        ring: ring_index,
+                        start,
+                    });
+                    next[ring_index][start] = end;
+                    chains[ring_index][chain_index].shortcut = true;
+                    continue;
+                }
+                let halves = match chain.halves {
+                    Some(halves) => halves,
+                    None => {
+                        let first = chains[ring_index].len();
+                        let halves = [
+                            Chain::new(ring, start, farthest),
+                            Chain::new(ring, farthest, end),
+                        ];
+                        chains[ring_index].extend(halves);
+                        chains[ring_index][chain_index].halves = Some([first, first + 1]);
+                        [first, first + 1]
+                    }
+                };
+                stack.extend(halves);
+            }
+        }
+    }
+    levels
+}
+
+/// The vertices a ring's simplification never removes, as the bounds of its
+/// top-level chains: the first vertex, the vertex farthest from it, and the
+/// vertex farthest from the line through both. They are never collinear in a
+/// valid ring, so the ring cannot collapse. Rings of up to four vertices, and
+/// degenerate ones, have no chain to simplify.
+fn ring_anchors(ring: &[Point]) -> Vec<usize> {
+    let count = ring.len();
+    if count <= 4 {
+        return Vec::new();
+    }
+    let a = ring[0];
+    let b = (1..count)
+        .max_by_key(|&index| {
+            let (dx, dy) = (
+                (ring[index][0] - a[0]) as i128,
+                (ring[index][1] - a[1]) as i128,
+            );
+            dx * dx + dy * dy
+        })
+        .unwrap();
+    let c = (1..count)
+        .max_by_key(|&index| cross(a, ring[b], ring[index]).abs())
+        .unwrap();
+    if cross(a, ring[b], ring[c]) == 0 {
+        return Vec::new();
+    }
+    let mut anchors = vec![0, b.min(c), b.max(c), count];
+    anchors.dedup();
+    anchors
 }
 
 #[cfg(test)]

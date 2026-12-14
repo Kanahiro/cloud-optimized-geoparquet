@@ -34,14 +34,14 @@ use crate::geoarrow_wkb;
 use crate::meta::{
     ensure_planar_geometry, geometry_family, BboxCovering, Covering, GeoMeta, GeometryFamily,
     Level, LodMeta, OverviewLod, OverviewsMeta, GEOARROW_ENCODING, GEO_METADATA_KEY, LOD_VERSION,
-    OVERVIEWS_COLUMN,
+    OVERVIEWS_COLUMN, PROGRESSIVE_ENCODING,
 };
 use crate::parallel_writer::ParallelWriter;
 use crate::wkb_bbox::{bounds_from_wkb, kind_from_wkb, Bbox, Bounds, GeomKind};
 
 use crate::wkb_simplify::{
-    first_viable_level, overview_scale, quantized_overview_with_fallback, OverviewParams,
-    QuantizedOverview,
+    first_viable_level, overview_scale, progressive_overview, quantized_overview_with_fallback,
+    OverviewParams, ProgressiveOverview, ProgressivePart, QuantizedOverview,
 };
 
 #[derive(Args)]
@@ -91,6 +91,12 @@ pub struct ConvertArgs {
     /// part of the same feature remains. Set to 0 to keep every part.
     #[arg(long, default_value_t = 1.0)]
     pub min_part_size_factor: f64,
+    /// How overviews are stored. `quantized` writes one complete geometry per
+    /// level. `progressive` writes each level as the vertices it adds to the
+    /// level before it, on the grid of the finest level, so no vertex is
+    /// stored twice; a reader combines the levels up to the one it wants.
+    #[arg(long, default_value = "quantized")]
+    pub overview_encoding: OverviewEncoding,
     /// Maximum top-level rows per data page. Page indexes and spatial page
     /// packing are always enabled; smaller pages permit finer spatial pruning.
     #[arg(long, default_value_t = 1024)]
@@ -144,6 +150,14 @@ pub struct ConvertArgs {
     /// readers without native geometry support.
     #[arg(long, default_value = "2.0")]
     pub geoparquet_version: GeoParquetVersion,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum OverviewEncoding {
+    /// `quantized_geoarrow`: independent geometries.
+    Quantized,
+    /// `progressive_geoarrow`: one nested vertex hierarchy.
+    Progressive,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -683,6 +697,7 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         );
     }
 
+    let progressive = args.overview_encoding == OverviewEncoding::Progressive;
     let overview_plan: Vec<OverviewPlan> = if !with_overviews {
         Vec::new()
     } else {
@@ -691,11 +706,17 @@ pub fn run(args: ConvertArgs) -> Result<()> {
             .enumerate()
             .map(|(level, resolution)| {
                 let params = overview_params(&args, *resolution);
-                let scale = overview_scale(params.tolerance)?;
+                // Progressive levels refine one another on the finest grid.
+                let scale = overview_scale(if progressive {
+                    overview_params(&args, *resolutions.last().unwrap()).tolerance
+                } else {
+                    params.tolerance
+                })?;
                 let center = [bounds.xy.cx(), bounds.xy.cy()];
                 Ok(OverviewPlan {
                     id: format!("l{level}"),
                     polygon: matches!(family, Some(GeometryFamily::Polygon)),
+                    progressive,
                     level,
                     params,
                     scale: [scale, scale],
@@ -770,14 +791,27 @@ pub fn run(args: ConvertArgs) -> Result<()> {
     // delta encoding. Normalize each family to its Multi layout so repairs and
     // mixed singular/multi source rows share one schema without a pre-scan.
     for overview in &overview_plan {
-        for axis in ["x", "y"] {
-            let mut path = vec![overview_column.clone(), overview.id.clone()];
-            for _ in 0..if overview.polygon { 3 } else { 2 } {
-                path.extend(["list".to_string(), "element".to_string()]);
-            }
-            path.push(axis.to_string());
-            props_builder = props_builder
-                .set_column_encoding(ColumnPath::from(path), Encoding::DELTA_BINARY_PACKED);
+        // Quantized coordinates are a walk, which delta encoding shortens.
+        // Progressive values are small integers of both signs, whose high
+        // bytes compress best apart from the low ones.
+        let (leaves, encoding): (&[&str], _) = if overview.progressive {
+            (&[], Encoding::BYTE_STREAM_SPLIT)
+        } else {
+            (&["x", "y"], Encoding::DELTA_BINARY_PACKED)
+        };
+        let mut element = vec![overview_column.clone(), overview.id.clone()];
+        for _ in 0..if overview.polygon { 3 } else { 2 } {
+            element.extend(["list".to_string(), "element".to_string()]);
+        }
+        // A progressive vertex is the list element itself.
+        for leaf in leaves
+            .iter()
+            .map(Some)
+            .chain(leaves.is_empty().then_some(None))
+        {
+            let mut path = element.clone();
+            path.extend(leaf.map(|leaf| leaf.to_string()));
+            props_builder = props_builder.set_column_encoding(ColumnPath::from(path), encoding);
         }
     }
     for parts in bbox_paths {
@@ -940,16 +974,23 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         levels: levels_meta,
         overviews: (!overview_plan.is_empty()).then(|| OverviewsMeta {
             column: overview_column,
-            encoding: GEOARROW_ENCODING.to_string(),
+            encoding: if progressive {
+                PROGRESSIVE_ENCODING
+            } else {
+                GEOARROW_ENCODING
+            }
+            .to_string(),
             lods: overview_plan
                 .iter()
                 .enumerate()
                 .map(|(index, overview)| {
+                    let base = (progressive && index > 0)
+                        .then(|| ("base".into(), overview_plan[index - 1].id.clone().into()));
                     (
                         overview.id.clone(),
                         OverviewLod {
                             level_indices: vec![index],
-                            properties: BTreeMap::from([
+                            properties: BTreeMap::from_iter(base.into_iter().chain([
                                 (
                                     "geometry_type".into(),
                                     serde_json::json!(if overview.polygon {
@@ -960,7 +1001,7 @@ pub fn run(args: ConvertArgs) -> Result<()> {
                                 ),
                                 ("scale".into(), serde_json::json!(overview.scale)),
                                 ("offset".into(), serde_json::json!(overview.offset)),
-                            ]),
+                            ])),
                         },
                     )
                 })
@@ -1153,6 +1194,8 @@ fn wkb_extension_metadata(column: &serde_json::Value) -> String {
 struct OverviewPlan {
     id: String,
     polygon: bool,
+    /// Whether the LoD holds only what it adds to the level before it.
+    progressive: bool,
     level: usize,
     params: OverviewParams,
     scale: [f64; 2],
@@ -1173,6 +1216,12 @@ fn coordinate_fields() -> Fields {
     ])
 }
 
+/// A vertex a progressive level adds, as little-endian gap, zigzag x and
+/// zigzag y: `gap` vertices of the level before it lie between the previous
+/// added vertex of the part and this one. One leaf keeps a row's vertices on one run of pages and stores the list
+/// levels once; byte stream split still compresses each byte of each field apart.
+const ADDED_VERTEX: DataType = DataType::FixedSizeBinary(12);
+
 fn list_type(element: DataType) -> DataType {
     DataType::List(Arc::new(Field::new("element", element, false)))
 }
@@ -1181,7 +1230,11 @@ fn overviews_struct_field(plan: &[OverviewPlan]) -> Field {
     let children: Vec<_> = plan
         .iter()
         .map(|overview| {
-            let mut data_type = list_type(list_type(DataType::Struct(coordinate_fields())));
+            let mut data_type = list_type(list_type(if overview.progressive {
+                ADDED_VERTEX
+            } else {
+                DataType::Struct(coordinate_fields())
+            }));
             if overview.polygon {
                 data_type = list_type(data_type);
             }
@@ -1843,6 +1896,38 @@ fn build_overviews_array(
     if !matches!(array.data_type(), DataType::Binary | DataType::LargeBinary) {
         bail!("primary geometry is not a WKB Binary/LargeBinary column");
     }
+    let fields = match overviews_struct_field(plan).data_type() {
+        DataType::Struct(fields) => fields.clone(),
+        _ => unreachable!(),
+    };
+    if plan.iter().any(|overview| overview.progressive) {
+        let level_params: Vec<_> = plan.iter().map(|overview| overview.params).collect();
+        let (overviews, starts): (Vec<_>, Vec<_>) = (0..array.len())
+            .into_par_iter()
+            .map(|index| {
+                let row = source_rows[index] as usize;
+                let entry_level = *entry_levels
+                    .get(row)
+                    .ok_or_else(|| anyhow!("internal: missing overview entry level"))?
+                    as usize;
+                let overview = bytes_at(index)
+                    .map(|bytes| progressive_overview(bytes, &level_params))
+                    .transpose()
+                    .with_context(|| format!("building the overview of input row {row}"))?
+                    .flatten();
+                Ok((overview, entry_level.max(first_covered_level)))
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .unzip();
+        let lod_arrays = plan
+            .par_iter()
+            .map(|lod| {
+                build_progressive_lod(&overviews, &starts, lod, first_covered_level <= lod.level)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(StructArray::new(fields, lod_arrays, None));
+    }
     let mut lod_arrays: Vec<ArrayRef> = Vec::with_capacity(plan.len());
     for overview in plan {
         let values: Vec<Option<QuantizedOverview>> = (0..array.len())
@@ -1886,11 +1971,102 @@ fn build_overviews_array(
         lod_arrays.push(build_lod_array(&values, overview.polygon)?);
     }
 
-    let fields = match overviews_struct_field(plan).data_type() {
-        DataType::Struct(fields) => fields.clone(),
-        _ => unreachable!(),
-    };
     Ok(StructArray::new(fields, lod_arrays, None))
+}
+
+/// One level of progressive overviews: for each row, the vertices that level
+/// adds. `starts` gives the level each row's overview begins at, where it
+/// holds everything up to that level. A row the level leaves unchanged, or
+/// has not reached, is an empty list.
+fn build_progressive_lod(
+    overviews: &[Option<ProgressiveOverview>],
+    starts: &[usize],
+    lod: &OverviewPlan,
+    covered: bool,
+) -> Result<ArrayRef> {
+    let shift = [0, 1].map(|axis| (lod.offset[axis] / lod.scale[axis]) as i64);
+    let (mut vertices, mut count) = (Vec::<u8>::new(), 0usize);
+    let mut parts = vec![0i32];
+    let mut members = vec![0i32];
+    let mut rows = vec![0i32];
+    for (overview, &start) in overviews.iter().zip(starts) {
+        let level_of = |level: usize| level.max(start);
+        // Coordinates are differences from the previous vertex of the row.
+        let mut previous = shift;
+        if let Some(overview) = overview.as_ref().filter(|overview| {
+            covered
+                && overview
+                    .members
+                    .iter()
+                    .flatten()
+                    .flat_map(|part| &part.levels)
+                    .any(|level| level_of(*level) == lod.level)
+        }) {
+            let present = |part: &&ProgressivePart| level_of(part.levels[0]) <= lod.level;
+            for member in overview.members.iter().take_while(|m| present(&&m[0])) {
+                for part in member.iter().take_while(present) {
+                    let mut gap = 0;
+                    for (point, level) in part.points.iter().zip(&part.levels) {
+                        let order = level_of(*level).cmp(&lod.level);
+                        let before = previous;
+                        if order.is_le() {
+                            previous = *point;
+                        }
+                        match order {
+                            std::cmp::Ordering::Less => gap += 1,
+                            std::cmp::Ordering::Equal => {
+                                // Zigzag keeps the high bytes of small differences zero.
+                                let cell = |axis: usize| {
+                                    i32::try_from(point[axis] - before[axis])
+                                        .map(|d| (d << 1) ^ (d >> 31))
+                                        .map_err(|_| {
+                                            anyhow!("overview coordinate exceeds the signed 32-bit range; use coarser resolutions")
+                                        })
+                                };
+                                for value in [gap, cell(0)?, cell(1)?] {
+                                    vertices.extend(value.to_le_bytes());
+                                }
+                                count += 1;
+                                gap = 0;
+                            }
+                            std::cmp::Ordering::Greater => {}
+                        }
+                    }
+                    parts.push(i32::try_from(count)?);
+                }
+                members.push(i32::try_from(parts.len() - 1)?);
+            }
+        }
+        rows.push(i32::try_from(if lod.polygon {
+            members.len() - 1
+        } else {
+            parts.len() - 1
+        })?);
+    }
+    let vertices: ArrayRef = Arc::new(arrow::array::FixedSizeBinaryArray::try_new(
+        12,
+        vertices.into(),
+        None,
+    )?);
+    let wrap = |offsets: Vec<i32>, child: ArrayRef, nulls| -> Result<ArrayRef> {
+        Ok(Arc::new(ListArray::try_new(
+            Arc::new(Field::new("element", child.data_type().clone(), false)),
+            OffsetBuffer::new(offsets.into()),
+            child,
+            nulls,
+        )?))
+    };
+    let parts = wrap(parts, vertices, None)?;
+    let child = if lod.polygon {
+        wrap(members, parts, None)?
+    } else {
+        parts
+    };
+    wrap(
+        rows,
+        child,
+        (!covered).then(|| NullBuffer::new_null(overviews.len())),
+    )
 }
 
 fn build_lod_array(values: &[Option<QuantizedOverview>], polygon: bool) -> Result<ArrayRef> {
@@ -2453,6 +2629,91 @@ fn str_pack_rec(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progressive_lods_decode_to_every_level_of_the_hierarchy() {
+        use crate::overview_validation::{refine_progressive, ProgressiveRow};
+
+        let polygon = |ring: Vec<[f64; 2]>| {
+            let mut wkb = vec![1, 3, 0, 0, 0, 1, 0, 0, 0];
+            wkb.extend((ring.len() as u32 + 1).to_le_bytes());
+            for point in ring.iter().chain(&ring[..1]) {
+                wkb.extend(point.iter().flat_map(|value| value.to_le_bytes()));
+            }
+            wkb
+        };
+        let wavy = (0..360).map(|step| {
+            let angle = f64::from(step).to_radians();
+            let radius = 1000.0 + 100.0 * (angle * 9.0).sin() + 10.0 * (angle * 61.0).sin();
+            [
+                (radius * angle.cos()).round(),
+                (radius * angle.sin()).round(),
+            ]
+        });
+        let square = [[3000., 0.], [3020., 0.], [3020., 20.], [3000., 20.]];
+        let sources = [
+            Some(polygon(wavy.collect())),
+            None,
+            Some(polygon(square.into())),
+        ];
+        let array = BinaryArray::from_iter(sources.iter().map(|wkb| wkb.as_deref()));
+        let plan: Vec<OverviewPlan> = [64., 16., 4., 1.]
+            .into_iter()
+            .enumerate()
+            .map(|(level, tolerance)| OverviewPlan {
+                id: format!("l{level}"),
+                polygon: true,
+                progressive: true,
+                level,
+                params: OverviewParams {
+                    tolerance,
+                    min_part_size: 0.0,
+                },
+                scale: [1.0, 1.0],
+                offset: [-512.0, 256.0],
+            })
+            .collect();
+        let params: Vec<_> = plan.iter().map(|lod| lod.params).collect();
+        // The row group is first read at level 1; the square enters at level 2.
+        let entry_levels = [0, 0, 2];
+        let lods = build_overviews_array(&array, 1, &plan, &[0, 1, 2], &entry_levels).unwrap();
+        assert_eq!(lods.column(0).null_count(), 3);
+
+        for (row, source) in sources.iter().enumerate() {
+            let hierarchy = source
+                .as_ref()
+                .and_then(|wkb| progressive_overview(wkb, &params).unwrap());
+            let start = (entry_levels[row] as usize).max(1);
+            let mut decoded = ProgressiveRow::new();
+            let mut counts = Vec::new();
+            for level in 1..plan.len() {
+                refine_progressive(&mut decoded, lods.column(level), row, true).unwrap();
+                let expected: ProgressiveRow = hierarchy
+                    .iter()
+                    .flat_map(|hierarchy| &hierarchy.members)
+                    .filter(|_| level >= start)
+                    .map(|rings| {
+                        let kept = rings.iter().filter(|ring| ring.levels[0] <= level);
+                        kept.map(|ring| {
+                            let points = ring.points.iter().zip(&ring.levels);
+                            points
+                                .filter(|(_, at)| **at <= level)
+                                .map(|(point, _)| [point[0] + 512, point[1] - 256])
+                                .collect()
+                        })
+                        .collect()
+                    })
+                    .collect();
+                assert_eq!(decoded, expected, "row {row}, level {level}");
+                counts.push(decoded.iter().flatten().flatten().count());
+            }
+            match row {
+                0 => assert!(counts[0] < counts[1] && counts[1] < counts[2], "{counts:?}"),
+                1 => assert_eq!(counts, [0, 0, 0]),
+                _ => assert_eq!(counts, [0, 4, 4]),
+            }
+        }
+    }
 
     #[test]
     fn spooled_gather_preserves_output_order_across_source_batches() {

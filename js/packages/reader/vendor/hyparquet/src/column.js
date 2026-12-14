@@ -132,7 +132,7 @@ export function readPage(reader, header, columnDecoder, dictionary, previousChun
  * @param {ColumnDecoder} columnDecoder
  * @param {DecodedArray | undefined} dictionary
  * @param {number} pageStart
- * @returns {{ skipped: number, values?: DecodedArray, definitionLevels?: number[], repetitionLevels?: number[] }}
+ * @returns {{ skipped: number, values?: DecodedArray, definitionLevels?: number[] | Uint8Array, repetitionLevels?: number[] | Uint8Array }}
  */
 function decodePage(reader, header, columnDecoder, dictionary, pageStart) {
   const { type, element, schemaPath, codec, compressors } = columnDecoder

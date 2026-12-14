@@ -3,13 +3,13 @@
  * definition and repetition levels, according to Dremel encoding.
  *
  * @param {any[]} output
- * @param {number[] | undefined} definitionLevels
- * @param {number[]} repetitionLevels
+ * @param {number[] | Uint8Array | undefined} definitionLevels
+ * @param {number[] | Uint8Array} repetitionLevels
  * @param {DecodedArray} values
  * @param {SchemaTree[]} schemaPath
  * @returns {DecodedArray}
  */
-export declare function assembleLists(output: any[], definitionLevels: number[] | undefined, repetitionLevels: number[], values: DecodedArray, schemaPath: SchemaTree[]): DecodedArray;
+export declare function assembleLists(output: any[], definitionLevels: number[] | Uint8Array | undefined, repetitionLevels: number[] | Uint8Array, values: DecodedArray, schemaPath: SchemaTree[]): DecodedArray;
 /**
  * Assemble a nested structure from subcolumn data.
  *

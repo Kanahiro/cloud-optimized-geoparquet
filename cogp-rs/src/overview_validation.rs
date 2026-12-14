@@ -94,6 +94,137 @@ pub(crate) fn validate_value(
         }
         _ => unreachable!(),
     }
+    validate_parts(kind, coordinates, part_ends, polygon_ends)
+}
+
+/// One row of a `progressive_geoarrow` chain in integer cells: polygons, their
+/// rings, and the vertices of each ring. Lines are the parts of one member.
+pub(crate) type ProgressiveRow = Vec<Vec<Vec<[i64; 2]>>>;
+
+/// Refine `geometry`, the row as its base LoD decodes it, with the row's value
+/// in the next LoD of the chain. Returns whether the value changed anything.
+pub(crate) fn refine_progressive(
+    geometry: &mut ProgressiveRow,
+    array: &dyn Array,
+    row: usize,
+    polygon: bool,
+) -> Result<bool> {
+    let value = list(array, row)?;
+    if value.is_empty() {
+        return Ok(false);
+    }
+    let members: Vec<ArrayRef> = if polygon {
+        (0..value.len())
+            .map(|index| list(value.as_ref(), index))
+            .collect::<Result<_>>()?
+    } else {
+        vec![value]
+    };
+    ensure!(
+        members.len() >= geometry.len(),
+        "progressive overview drops a polygon"
+    );
+    geometry.resize(members.len(), Vec::new());
+    let mut previous = [0i64; 2];
+    for (parts, member) in geometry.iter_mut().zip(&members) {
+        ensure!(
+            member.len() >= parts.len().max(1),
+            "progressive overview drops a part"
+        );
+        parts.resize(member.len(), Vec::new());
+        for (index, part) in parts.iter_mut().enumerate() {
+            let added = list(member.as_ref(), index)?;
+            ensure!(added.null_count() == 0, "null overview vertex");
+            let added = added
+                .as_any()
+                .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
+                .filter(|added| added.value_length() == 12)
+                .context("progressive overview vertices must be 12-byte values")?;
+            let field = |vertex: usize, field: usize| {
+                let bytes = &added.value(vertex)[field * 4..field * 4 + 4];
+                i32::from_le_bytes(bytes.try_into().unwrap())
+            };
+            let existing = std::mem::take(part);
+            ensure!(
+                !existing.is_empty() || !added.is_empty(),
+                "empty progressive overview part"
+            );
+            let mut kept = existing.iter();
+            for vertex in 0..added.len() {
+                let gap = usize::try_from(field(vertex, 0))
+                    .ok()
+                    .filter(|gap| *gap <= kept.len())
+                    .context("progressive overview gap exceeds the existing vertices")?;
+                for point in kept.by_ref().take(gap) {
+                    previous = *point;
+                    part.push(*point);
+                }
+                let unzigzag = |z: i32| i64::from(((z as u32) >> 1) as i32 ^ -(z & 1));
+                previous = [
+                    previous[0] + unzigzag(field(vertex, 1)),
+                    previous[1] + unzigzag(field(vertex, 2)),
+                ];
+                ensure!(
+                    previous.iter().all(|cell| i32::try_from(*cell).is_ok()),
+                    "progressive overview coordinate exceeds the signed 32-bit range"
+                );
+                part.push(previous);
+            }
+            for point in kept {
+                previous = *point;
+                part.push(*point);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Validate a decoded `progressive_geoarrow` row. A row that no LoD of the
+/// chain has given a part yet renders nothing and is valid.
+pub(crate) fn validate_progressive(
+    geometry: &ProgressiveRow,
+    polygon: bool,
+    transform: &QuantizationMeta,
+) -> Result<()> {
+    if geometry.is_empty() {
+        return Ok(());
+    }
+    let mut coordinates = Vec::new();
+    let mut part_ends = Vec::new();
+    let mut polygon_ends = Vec::new();
+    for member in geometry {
+        for part in member {
+            // Rings are stored open; lines as they are.
+            for point in part.iter().chain(part.first().filter(|_| polygon)) {
+                let x = transform.offset[0] + transform.scale[0] * point[0] as f64;
+                let y = transform.offset[1] + transform.scale[1] * point[1] as f64;
+                ensure!(
+                    x.is_finite() && y.is_finite(),
+                    "non-finite decoded overview coordinate"
+                );
+                coordinates.push(Coord { x, y });
+            }
+            part_ends.push(coordinates.len());
+        }
+        if polygon {
+            polygon_ends.push(part_ends.len());
+        }
+    }
+    validate_parts(
+        if polygon { 6 } else { 5 },
+        coordinates,
+        part_ends,
+        polygon_ends,
+    )
+}
+
+/// The structural rules shared by every encoding, on a decoded geometry.
+fn validate_parts(
+    kind: i8,
+    coordinates: Vec<Coord<f64>>,
+    mut part_ends: Vec<usize>,
+    mut polygon_ends: Vec<usize>,
+) -> Result<()> {
     ensure!(!coordinates.is_empty(), "empty overview geometry");
     if kind == 2 {
         ensure!(

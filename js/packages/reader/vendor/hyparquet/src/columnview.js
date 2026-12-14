@@ -107,8 +107,10 @@ function indexLeaf(leaf, selectedStart, selectedEnd) {
       if (events) firstEvent = false
       return count + events
     }
-    for (const level of page.repetitionLevels) {
-      if (firstEvent || level === 0) count++
+    // COGP local change (see ../README.md): indexed loop instead of an iterator
+    const { repetitionLevels } = page
+    for (let i = 0; i < repetitionLevels.length; i++) {
+      if (firstEvent || repetitionLevels[i] === 0) count++
       firstEvent = false
     }
     return count
@@ -124,15 +126,20 @@ function indexLeaf(leaf, selectedStart, selectedEnd) {
   const pages = leaf.pages.map(page => {
     const eventStart = eventCount
     const valueStart = valueCount
-    const count = page.repetitionLevels.length || page.definitionLevels.length || page.values.length
+    // COGP local change (see ../README.md): the level arrays and their
+    // emptiness are read once per page instead of once per event
+    const { repetitionLevels, definitionLevels } = page
+    const flat = !repetitionLevels.length
+    const defined = !definitionLevels.length
+    const count = repetitionLevels.length || definitionLevels.length || page.values.length
     for (let i = 0; i < count; i++) {
-      if (!eventCount || !page.repetitionLevels.length || page.repetitionLevels[i] === 0) {
+      if (!eventCount || flat || repetitionLevels[i] === 0) {
         if (rowCount >= expectedRows) throw new Error('parquet column view row count exceeds metadata')
         rowOffsets[rowCount] = eventCount
         valueOffsets[rowCount] = valueCount
         rowCount++
       }
-      if (!page.definitionLevels.length || page.definitionLevels[i] === maxDefinitionLevel) valueCount++
+      if (defined || definitionLevels[i] === maxDefinitionLevel) valueCount++
       eventCount++
     }
     return { ...page, eventStart, eventEnd: eventCount, valueStart }

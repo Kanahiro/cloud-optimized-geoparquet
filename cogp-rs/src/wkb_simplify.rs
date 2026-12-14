@@ -274,6 +274,292 @@ pub fn first_viable_level(bytes: &[u8], levels: &[OverviewParams]) -> Result<usi
     Ok(levels.len() - 1)
 }
 
+/// One ring or line of a [`ProgressiveOverview`], in cells of its grid. Rings
+/// are implicitly closed.
+pub(crate) struct ProgressivePart {
+    pub points: Vec<Point>,
+    /// The level each vertex first appears at. A part appears with its
+    /// earliest vertices, and its first vertex is one of them.
+    pub levels: Vec<usize>,
+}
+
+/// Every level's overview of one geometry as a single nested hierarchy: the
+/// overview of a level is the vertices that have appeared by then, in order.
+/// Members, and the holes of each polygon, are ordered by the level they
+/// appear at, so those of a level are a prefix of those of every finer level.
+pub(crate) struct ProgressiveOverview {
+    /// Polygons as rings, shell first; a line is a member of one part.
+    pub members: Vec<Vec<ProgressivePart>>,
+}
+
+/// The first level at which `size` is no smaller than the level's minimum
+/// part size, or `levels.len()`.
+fn size_level(size: f64, levels: &[OverviewParams]) -> usize {
+    levels.partition_point(|params| size < params.min_part_size)
+}
+
+/// Build the progressive overview of a geometry on the grid of the finest of
+/// `levels`, which are ordered coarse to fine. Returns `None` for an empty
+/// source geometry.
+///
+/// A vertex is kept at a level by Douglas-Peucker at that level's tolerance,
+/// measured against the source, and parts smaller than a level's minimum
+/// part size are omitted from it. The largest member is present at every
+/// level, so the overview is never empty.
+pub(crate) fn progressive_overview(
+    bytes: &[u8],
+    levels: &[OverviewParams],
+) -> Result<Option<ProgressiveOverview>> {
+    for params in levels {
+        validate_params(params)?;
+    }
+    let Some(finest) = levels.last() else {
+        bail!("simplification profile requires at least one tolerance");
+    };
+    let mut source = parse_complete_geometry(bytes)?;
+    if !has_coordinates(&source) {
+        return Ok(None);
+    }
+    strip_to_xy(&mut source);
+    let grid = quantization_grid(finest.tolerance);
+    let tolerances: Vec<f64> = levels
+        .iter()
+        .map(|params| params.tolerance / grid)
+        .collect();
+    let members = if let Some(lines) = line_members(&source) {
+        progressive_lines(&lines, levels, &tolerances, grid)
+    } else if let Some(polygons) = polygon_members(&source) {
+        // Repair can fail on one grid and succeed on a coarser one. Grids
+        // nest, so the coarser polygon is exact on this grid after scaling.
+        let mut factors: Vec<f64> = levels
+            .iter()
+            .rev()
+            .map(|params| quantization_grid(params.tolerance) / grid)
+            .filter(|factor| factor.fract() == 0.0)
+            .collect();
+        factors.dedup();
+        factors.into_iter().find_map(|factor| {
+            progressive_polygons(&polygons, levels, &tolerances, grid, factor as i64)
+        })
+    } else {
+        None
+    };
+    let members = members
+        .filter(|members| !members.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("geometry cannot be represented as a valid rendering overview")
+        })?;
+    Ok(Some(ProgressiveOverview { members }))
+}
+
+/// The lines of a LineString or MultiLineString.
+fn line_members(source: &Geometry) -> Option<Vec<&Vec<Coordinate>>> {
+    match (geometry_kind(source.raw_type), &source.body) {
+        (2, Body::LineString(points)) => Some(vec![points]),
+        (5, Body::Collection(children)) => children
+            .iter()
+            .map(|child| match &child.body {
+                Body::LineString(points) if geometry_kind(child.raw_type) == 2 => Some(points),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
+/// The polygons of a Polygon or MultiPolygon.
+fn polygon_members(source: &Geometry) -> Option<Vec<&Vec<Vec<Coordinate>>>> {
+    match (geometry_kind(source.raw_type), &source.body) {
+        (3, Body::Polygon(rings)) => Some(vec![rings]),
+        (6, Body::Collection(children)) => children
+            .iter()
+            .map(|child| match &child.body {
+                Body::Polygon(rings) if geometry_kind(child.raw_type) == 3 => Some(rings),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
+/// Order members by the level they appear at, the largest at every level.
+fn order_members<T>(members: Vec<(f64, T)>, levels: &[OverviewParams]) -> Vec<(usize, T)> {
+    let largest = (0..members.len()).max_by(|&a, &b| members[a].0.total_cmp(&members[b].0));
+    let mut members: Vec<(usize, T)> = members
+        .into_iter()
+        .enumerate()
+        .map(|(index, (size, member))| {
+            let level = if Some(index) == largest {
+                0
+            } else {
+                size_level(size, levels)
+            };
+            (level, member)
+        })
+        .filter(|(level, _)| *level < levels.len())
+        .collect();
+    members.sort_by_key(|(level, _)| *level);
+    members
+}
+
+fn progressive_lines(
+    lines: &[&Vec<Coordinate>],
+    levels: &[OverviewParams],
+    tolerances: &[f64],
+    grid: f64,
+) -> Option<Vec<Vec<ProgressivePart>>> {
+    let snapped: Vec<(f64, Vec<Point>)> = lines
+        .iter()
+        .filter_map(|points| {
+            let mut snapped = points
+                .iter()
+                .map(|point| snap(point, grid))
+                .collect::<Option<Vec<_>>>()?;
+            snapped.dedup();
+            if snapped.len() < 2 {
+                snapped = revive_short_line(points, grid)?;
+            }
+            Some((line_length(points), snapped))
+        })
+        .collect();
+    Some(
+        order_members(snapped, levels)
+            .into_iter()
+            .map(|(level, points)| {
+                let levels = line_levels(&points, tolerances, level);
+                vec![retain_levels(points, levels, tolerances.len())]
+            })
+            .collect(),
+    )
+}
+
+/// Drop the vertices that no level keeps.
+fn retain_levels(points: Vec<Point>, levels: Vec<usize>, level_count: usize) -> ProgressivePart {
+    let (points, levels) = points
+        .into_iter()
+        .zip(levels)
+        .filter(|(_, level)| *level < level_count)
+        .unzip();
+    ProgressivePart { points, levels }
+}
+
+/// The level each vertex of a line first appears at under Douglas-Peucker,
+/// for `tolerances` in cells ordered coarse to fine. A vertex outlives the
+/// chain it splits, so the vertices of a level are a subset of those of every
+/// finer level. Both ends appear with the line, and a closed line keeps a
+/// third vertex so that it cannot collapse to a point.
+fn line_levels(points: &[Point], tolerances: &[f64], line_level: usize) -> Vec<usize> {
+    let last = points.len() - 1;
+    let mut levels = vec![tolerances.len(); points.len()];
+    levels[0] = line_level;
+    levels[last] = line_level;
+    let closed = points[0] == points[last];
+    let mut stack = vec![(0, last, f64::INFINITY)];
+    while let Some((start, end, bound2)) = stack.pop() {
+        let mut farthest = None;
+        let mut distance2 = -1.0;
+        for index in start + 1..end {
+            let candidate =
+                overview_topology::segment_distance2(points[index], points[start], points[end]);
+            if candidate > distance2 {
+                distance2 = candidate;
+                farthest = Some(index);
+            }
+        }
+        let Some(farthest) = farthest else { continue };
+        distance2 = if closed && end - start == last {
+            f64::INFINITY
+        } else {
+            distance2.min(bound2)
+        };
+        let level = tolerances
+            .partition_point(|tolerance| distance2 <= tolerance * tolerance)
+            .max(line_level);
+        if level == tolerances.len() {
+            // Nothing inside this chain is farther from it than this vertex.
+            continue;
+        }
+        levels[farthest] = level;
+        stack.push((start, farthest, distance2));
+        stack.push((farthest, end, distance2));
+    }
+    levels
+}
+
+fn progressive_polygons(
+    members: &[&Vec<Vec<Coordinate>>],
+    levels: &[OverviewParams],
+    tolerances: &[f64],
+    grid: f64,
+    factor: i64,
+) -> Option<Vec<Vec<ProgressivePart>>> {
+    // Snap to `factor` cells of the grid, then express the result in cells.
+    let coarse = grid * factor as f64;
+    let snapped = members
+        .iter()
+        .map(|rings| {
+            rings
+                .iter()
+                .map(|ring| {
+                    ring.iter()
+                        .map(|point| snap(point, coarse))
+                        .collect::<Option<Ring>>()
+                })
+                .collect::<Option<Vec<_>>>()
+        })
+        .collect::<Option<Polygons>>()?;
+    let revive = |index: usize| revive_tiny_polygon(members[index], &snapped[index], coarse);
+    let mut polygons = overview_topology::normalize(snapped.clone(), revive)?;
+    for point in polygons.iter_mut().flatten().flatten() {
+        *point = [point[0] * factor, point[1] * factor];
+    }
+    // Sizes are those of the valid grid polygons: repair can merge or split
+    // the source's members.
+    let ring_area = |ring: &Ring| overview_topology::area2(ring).unsigned_abs() as f64 / 2.0;
+    let length = |area: f64| area.max(0.0).sqrt() * grid;
+    let sized = polygons
+        .into_iter()
+        .map(|rings| {
+            let holes: f64 = rings[1..].iter().map(ring_area).sum();
+            (length(ring_area(&rings[0]) - holes), rings)
+        })
+        .collect();
+    let mut ring_levels = Vec::new();
+    let mut polygons: Polygons = order_members(sized, levels)
+        .into_iter()
+        .map(|(member_level, mut rings)| {
+            let mut holes: Vec<(usize, Ring)> = rings
+                .drain(1..)
+                .map(|hole| {
+                    let level = size_level(length(ring_area(&hole)), levels).max(member_level);
+                    (level, hole)
+                })
+                .filter(|(level, _)| *level < levels.len())
+                .collect();
+            holes.sort_by_key(|(level, _)| *level);
+            ring_levels.push(member_level);
+            ring_levels.extend(holes.iter().map(|(level, _)| *level));
+            rings.extend(holes.into_iter().map(|(_, hole)| hole));
+            rings
+        })
+        .collect();
+    let mut vertex_levels =
+        overview_topology::simplify_levels(&mut polygons, tolerances, &ring_levels).into_iter();
+    Some(
+        polygons
+            .into_iter()
+            .map(|rings| {
+                rings
+                    .into_iter()
+                    .map(|ring| {
+                        retain_levels(ring, vertex_levels.next().unwrap(), tolerances.len())
+                    })
+                    .collect()
+            })
+            .collect(),
+    )
+}
+
 enum OverviewOutcome {
     Built(GridGeometry),
     /// The feature is too small to see at this LoD.
@@ -1617,5 +1903,133 @@ mod tests {
     fn misaligned_offsets_are_rejected() {
         let wkb = polygon_wkb(&[square(0., 0., 10.)]);
         assert!(quantized_overview(&wkb, 1.0, [0.5, 0.0]).is_err());
+    }
+
+    /// The parts a progressive overview holds at `level`, in grid cells.
+    fn progressive_at(overview: &ProgressiveOverview, level: usize) -> Vec<Vec<Vec<Point>>> {
+        let present = |part: &&ProgressivePart| part.levels[0] <= level;
+        overview
+            .members
+            .iter()
+            .take_while(|member| present(&&member[0]))
+            .map(|member| {
+                member
+                    .iter()
+                    .take_while(present)
+                    .map(|part| {
+                        let kept = part.points.iter().zip(&part.levels);
+                        kept.filter(|(_, at)| **at <= level)
+                            .map(|(point, _)| *point)
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn wavy_ring(x: f64, y: f64, radius: f64) -> Vec<(f64, f64)> {
+        let mut ring: Vec<(f64, f64)> = (0..720)
+            .map(|step| {
+                let angle = f64::from(step).to_radians() / 2.0;
+                let r = radius * (1.0 + 0.1 * (angle * 9.0).sin() + 0.01 * (angle * 61.0).sin());
+                ((x + r * angle.cos()).round(), (y + r * angle.sin()).round())
+            })
+            .collect();
+        ring.push(ring[0]);
+        ring
+    }
+
+    #[test]
+    fn progressive_levels_are_nested_valid_and_within_tolerance() {
+        let shell = wavy_ring(0., 0., 1000.);
+        let wkb = multi_wkb(
+            6,
+            &[
+                polygon_wkb(&[square(3000., 0., 20.)]),
+                polygon_wkb(&[shell.clone(), wavy_ring(0., 0., 60.)]),
+            ],
+        );
+        let levels: Vec<OverviewParams> = [64., 16., 4., 1.]
+            .into_iter()
+            .map(|tolerance| OverviewParams {
+                tolerance,
+                min_part_size: tolerance * 4.0,
+            })
+            .collect();
+        let overview = progressive_overview(&wkb, &levels).unwrap().unwrap();
+
+        // Parts are ordered by the level they appear at, which is that of
+        // their first vertex, so the parts of a level are a prefix.
+        let part_levels = |member: &Vec<ProgressivePart>| -> Vec<usize> {
+            member.iter().map(|part| part.levels[0]).collect()
+        };
+        for member in &overview.members {
+            assert!(part_levels(member).is_sorted());
+            for part in member {
+                assert_eq!(part.levels.iter().min(), Some(&part.levels[0]));
+            }
+        }
+        assert!(overview.members.iter().map(|m| m[0].levels[0]).is_sorted());
+
+        let mut counts = Vec::new();
+        for (level, params) in levels.iter().enumerate() {
+            let members = progressive_at(&overview, level);
+            // The big polygon alone, then its hole, then the small square.
+            assert_eq!(members.len(), if level < 2 { 1 } else { 2 });
+            assert_eq!(members[0].len(), if level < 1 { 1 } else { 2 });
+            let polygons: Vec<Polygon<f64>> = members
+                .iter()
+                .map(|rings| {
+                    let mut rings = rings.iter().map(|ring| {
+                        assert!(ring.len() >= 3);
+                        let closed = ring.iter().chain(&ring[..1]);
+                        LineString::from_iter(closed.map(|p| Coord {
+                            x: p[0] as f64,
+                            y: p[1] as f64,
+                        }))
+                    });
+                    Polygon::new(rings.next().unwrap(), rings.collect())
+                })
+                .collect();
+            assert!(multipolygon_valid(&polygons), "level {level}");
+            // Every source vertex of the shell lies within the tolerance.
+            let ring = &members[0][0];
+            let limit = (params.tolerance + 1.0).powi(2);
+            for &(x, y) in &shell {
+                let nearest = (0..ring.len())
+                    .map(|i| {
+                        let [a, b] = [ring[i], ring[(i + 1) % ring.len()]];
+                        overview_topology::segment_distance2([x as i64, y as i64], a, b)
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                assert!(nearest <= limit, "level {level}: {nearest}");
+            }
+            counts.push(members.iter().flatten().flatten().count());
+        }
+        assert!(counts.is_sorted() && counts[0] < counts[3], "{counts:?}");
+        assert!(counts[0] <= 40 && counts[3] >= 300, "{counts:?}");
+    }
+
+    #[test]
+    fn progressive_lines_keep_their_ends_and_gain_vertices() {
+        let points: Vec<(f64, f64)> = (0..200)
+            .map(|i| {
+                (
+                    f64::from(i),
+                    f64::from((i * 7) % 13) + f64::from(i / 20 % 2) * 40.,
+                )
+            })
+            .collect();
+        let overview = progressive_overview(&line_wkb(&points), &levels(&[32., 8., 1.]))
+            .unwrap()
+            .unwrap();
+        let counts: Vec<usize> = (0..3)
+            .map(|level| {
+                let line = &progressive_at(&overview, level)[0][0];
+                assert_eq!([line[0], line[line.len() - 1]], [[0, 0], [199, 42]]);
+                line.len()
+            })
+            .collect();
+        assert!(counts[0] < counts[1] && counts[1] < counts[2], "{counts:?}");
     }
 }

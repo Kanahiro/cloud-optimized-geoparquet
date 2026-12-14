@@ -6,8 +6,8 @@ import { decodeVariantColumn } from './variant.js'
  * definition and repetition levels, according to Dremel encoding.
  *
  * @param {any[]} output
- * @param {number[] | undefined} definitionLevels
- * @param {number[]} repetitionLevels
+ * @param {number[] | Uint8Array | undefined} definitionLevels
+ * @param {number[] | Uint8Array} repetitionLevels
  * @param {DecodedArray} values
  * @param {SchemaTree[]} schemaPath
  * @returns {DecodedArray}

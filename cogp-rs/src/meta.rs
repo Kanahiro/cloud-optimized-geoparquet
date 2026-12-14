@@ -1,3 +1,4 @@
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -6,6 +7,7 @@ pub const GEOPARQUET_VERSION: &str = "1.1.0";
 /// Default overview column name used by the converter; readers use `overviews.column`.
 pub const OVERVIEWS_COLUMN: &str = "overviews";
 pub const GEOARROW_ENCODING: &str = "quantized_geoarrow";
+pub const PROGRESSIVE_ENCODING: &str = "progressive_geoarrow";
 /// Version of the LoD extension this crate writes, recorded in `geo.lod.version`.
 pub const LOD_VERSION: &str = "3.0.0";
 
@@ -111,7 +113,7 @@ impl LodMeta {
             let mut assigned = vec![false; self.levels.len()];
             for (lod, metadata) in &overviews.lods {
                 ensure!(!lod.is_empty(), "invalid overview LoD name `{lod}`");
-                if overviews.is_supported() {
+                if overviews.is_supported() || overviews.is_progressive() {
                     let quantization = metadata
                         .quantization()
                         .map_err(|error| anyhow::anyhow!("overview `{lod}`: {error}"))?;
@@ -127,6 +129,37 @@ impl LodMeta {
                         quantization.offset.iter().all(|v| v.is_finite()),
                         "overview `{lod}` offset must be finite"
                     );
+                    if overviews.is_progressive() {
+                        ensure!(
+                            quantization.geometry_type.starts_with("Multi"),
+                            "overview `{lod}` geometry_type must be a Multi type"
+                        );
+                        // A chain shares one grid, and ends: no LoD refines itself.
+                        let mut base = metadata;
+                        for _ in 0..overviews.lods.len() {
+                            let Some(name) = base.properties.get("base") else {
+                                break;
+                            };
+                            base = name
+                                .as_str()
+                                .and_then(|name| overviews.lods.get(name))
+                                .with_context(|| {
+                                    format!("overview `{lod}` base {name} is not a LoD")
+                                })?;
+                            let grid = base.quantization().ok();
+                            ensure!(
+                                grid.is_some_and(|grid| grid.geometry_type
+                                    == quantization.geometry_type
+                                    && grid.scale == quantization.scale
+                                    && grid.offset == quantization.offset),
+                                "overview `{lod}` must share its base's geometry_type, scale and offset"
+                            );
+                        }
+                        ensure!(
+                            !base.properties.contains_key("base"),
+                            "overview `{lod}` base chain does not end"
+                        );
+                    }
                 }
                 ensure!(
                     !metadata.level_indices.is_empty(),
@@ -237,6 +270,11 @@ pub struct OverviewLod {
 }
 
 impl OverviewLod {
+    /// The LoD a `progressive_geoarrow` LoD refines.
+    pub fn base(&self) -> Option<&str> {
+        self.properties.get("base")?.as_str()
+    }
+
     pub fn quantization(&self) -> anyhow::Result<QuantizationMeta> {
         Ok(serde_json::from_value(serde_json::to_value(
             &self.properties,
@@ -248,6 +286,28 @@ impl OverviewsMeta {
     /// Whether this implementation can decode the declared encoding.
     pub fn is_supported(&self) -> bool {
         self.encoding == GEOARROW_ENCODING
+    }
+
+    /// Whether the overviews are `progressive_geoarrow`, which the validator
+    /// checks but [`crate::reader`] does not decode yet.
+    pub fn is_progressive(&self) -> bool {
+        self.encoding == PROGRESSIVE_ENCODING
+    }
+
+    /// The LoDs in an order that puts every `progressive_geoarrow` base
+    /// before the LoDs refining it. Assumes validated metadata.
+    pub fn chain_order(&self) -> Vec<&str> {
+        let depth = |lod: &str| {
+            let mut lod = &self.lods[lod];
+            let mut depth = 0;
+            while let Some(base) = lod.base().and_then(|base| self.lods.get(base)) {
+                (lod, depth) = (base, depth + 1);
+            }
+            depth
+        };
+        let mut order: Vec<&str> = self.lods.keys().map(String::as_str).collect();
+        order.sort_by_key(|lod| depth(lod));
+        order
     }
 }
 
@@ -360,6 +420,41 @@ mod tests {
             .unwrap()
             .level_indices = vec![1];
         assert!(broken.validate(1).is_err());
+    }
+
+    #[test]
+    fn progressive_bases_form_chains_on_one_grid() {
+        let metadata = |edit: fn(&mut serde_json::Value)| {
+            let lod = |level: usize| {
+                json!({"level_indices":[level],
+                "geometry_type":"MultiPolygon","scale":[0.5,0.5],"offset":[0.0,0.0]})
+            };
+            let mut lods = json!({"l0": lod(0), "l1": lod(1), "l2": lod(2)});
+            lods["l1"]["base"] = json!("l0");
+            lods["l2"]["base"] = json!("l1");
+            edit(&mut lods);
+            let levels: Vec<_> = [4.0, 2.0, 1.0]
+                .map(|resolution| json!({"row_group_end":0,"resolution":resolution}))
+                .into();
+            serde_json::from_value::<LodMeta>(json!({"levels":levels,"overviews":{
+                "column":"overviews","encoding":"progressive_geoarrow","lods":lods}}))
+            .unwrap()
+        };
+        let valid = metadata(|_| ());
+        valid.validate(1).unwrap();
+        let overviews = valid.overviews.unwrap();
+        assert!(overviews.is_progressive() && !overviews.is_supported());
+        assert_eq!(overviews.chain_order(), ["l0", "l1", "l2"]);
+        for broken in [
+            metadata(|lods| lods["l0"]["base"] = json!("l2")),
+            metadata(|lods| lods["l1"]["base"] = json!("l1")),
+            metadata(|lods| lods["l1"]["base"] = json!("missing")),
+            metadata(|lods| lods["l1"]["base"] = json!(0)),
+            metadata(|lods| lods["l2"]["scale"] = json!([1.0, 1.0])),
+            metadata(|lods| lods["l0"]["geometry_type"] = json!("Polygon")),
+        ] {
+            assert!(broken.validate(1).is_err());
+        }
     }
 
     #[test]

@@ -36,33 +36,41 @@ export function rootColumnNames(schema: readonly SchemaElementLike[]): string[] 
  * This keeps sibling leaves out of its range plan; the reader independently
  * excludes primary WKB from the requested root-column list. The file itself
  * and its public schema are unchanged.
+ *
+ * `boundaries` gives the effective boundary of each of `lods`. A LoD is null
+ * in every later row group, so its chunks there are left out as well.
  */
-export function projectOverviewMetadata<T extends OverviewFileMetadata>(metadata: T, lod: string, column: string): T {
+export function projectOverviewMetadata<T extends OverviewFileMetadata>(metadata: T, lods: readonly string[],
+  column: string, boundaries?: readonly number[]): T {
   const { start, end, node, children } = overviewRange(metadata.schema, column);
-  const selected = children.find(({ index }) => metadata.schema[index]!.name === lod);
-  if (!selected) throw new Error(`overview LoD \`${lod}\` is missing from the Parquet schema`);
+  const selected = children.filter(({ index }) => lods.includes(metadata.schema[index]!.name));
+  const missing = lods.find(lod => !selected.some(({ index }) => metadata.schema[index]!.name === lod));
+  if (missing !== undefined) throw new Error(`overview LoD \`${missing}\` is missing from the Parquet schema`);
 
   const schema = [
     ...metadata.schema.slice(0, start),
-    { ...node, num_children: 1 },
-    ...metadata.schema.slice(selected.index, selected.index + selected.size),
+    { ...node, num_children: selected.length },
+    ...selected.flatMap(({ index, size }) => metadata.schema.slice(index, index + size)),
     ...metadata.schema.slice(end),
   ];
-  const row_groups = metadata.row_groups.map((rowGroup) => ({
+  const row_groups = metadata.row_groups.map((rowGroup, group) => ({
     ...rowGroup,
     columns: rowGroup.columns.filter((chunk) => {
       const path = chunk.meta_data?.path_in_schema;
-      return path?.[0] !== column || path[1] === lod;
+      if (path?.[0] !== column) return true;
+      const lod = lods.indexOf(path[1]!);
+      return lod !== -1 && group <= (boundaries?.[lod] ?? Infinity);
     }),
   }));
   return { ...metadata, schema, row_groups } as T;
 }
 
 /**
- * Check the physical `quantized_geoarrow` schema of the declared overview
- * column: a required struct whose children map one-to-one to the declared
- * LoDs, each a nullable standard LIST nested to its geometry type's depth,
- * ending in a required struct of required signed int32 `x`, `y`.
+ * Check the physical schema of the declared overview column: a required
+ * struct whose children map one-to-one to the declared LoDs, each a nullable
+ * standard LIST nested to its geometry type's depth, ending in a required
+ * struct of required signed int32 `x`, `y`, or in required 12-byte values for
+ * `progressive_geoarrow`.
  */
 export function validateOverviewSchema(schema: readonly SchemaElementLike[], overviews: SupportedOverviewsMetadata): void {
   const column = overviews.column;
@@ -78,8 +86,9 @@ export function validateOverviewSchema(schema: readonly SchemaElementLike[], ove
     const child = children.find(({ index }) => schema[index]!.name === lod);
     if (!child) throw new Error(`geo.lod.overviews.lods.${lod} has no \`${column}.${lod}\` field`);
     const { depth } = geoArrowLayout(metadata.geometry_type);
-    const invalid = () => new Error(
-      `\`${column}.${lod}\` must be a nullable ${depth}-level list of non-null struct<x: int32, y: int32>`);
+    const progressive = overviews.encoding === 'progressive_geoarrow';
+    const invalid = () => new Error(`\`${column}.${lod}\` must be a nullable ${depth}-level list of non-null ${
+      progressive ? '12-byte values' : 'struct<x: int32, y: int32>'}`);
     let index = child.index;
     for (let level = 0; level < depth; level++) {
       const list = schema[index]!;
@@ -92,9 +101,12 @@ export function validateOverviewSchema(schema: readonly SchemaElementLike[], ove
       index += 2;
     }
     const coordinate = schema[index]!;
-    const [x, y] = [schema[index + 1], schema[index + 2]];
-    if (coordinate.num_children !== 2 || coordinate.type !== undefined
-      || x?.name !== 'x' || y?.name !== 'y' || !isInt32(x) || !isInt32(y)) throw invalid();
+    if (progressive) {
+      if (coordinate.type !== 'FIXED_LEN_BYTE_ARRAY' || coordinate.type_length !== 12) throw invalid();
+    } else if (coordinate.num_children !== 2 || coordinate.type !== undefined
+      || ['x', 'y'].some((name, i) => schema[index + 1 + i]?.name !== name || !isInt32(schema[index + 1 + i]!))) {
+      throw invalid();
+    }
   }
 }
 

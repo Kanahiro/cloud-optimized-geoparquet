@@ -44,6 +44,7 @@ export interface BaseParquetReadOptions {
   pageLocationsByGroup?: Record<string, PageLocation[]>[] // offset-index locations keyed by physical leaf path
   compressors?: Compressors // custom decompressors
   utf8?: boolean // decode byte arrays as utf8 strings (default true)
+  flatFixedLenByteArray?: boolean // COGP local change: BYTE_STREAM_SPLIT pages of FIXED_LEN_BYTE_ARRAY columns without a logical type yield one Uint8Array of contiguous values instead of one per value; for onColumnView readers, get() and toArray() do not support it (default false)
   parsers?: Partial<ParquetParsers> // custom parsers to decode advanced types, merged over the defaults
   geoparquet?: boolean // parse geoparquet metadata and set logical type to geometry/geography for geospatial columns (default true)
   useOffsetIndex?: boolean // use offset index to limit column chunk reads when available (default false)
@@ -95,8 +96,9 @@ export interface ParquetScan {
 /** A decoded physical page, before list, struct, and map assembly. */
 export interface ColumnLevelPage {
   values: DecodedArray
-  definitionLevels: number[]
-  repetitionLevels: number[]
+  // COGP local change: levels that fit in a byte are a Uint8Array
+  definitionLevels: number[] | Uint8Array
+  repetitionLevels: number[] | Uint8Array
 }
 
 /** One physical leaf and its row-boundary index within a row group. */
@@ -452,8 +454,8 @@ export interface DataPageHeaderV2 {
 }
 
 interface DataPage {
-  definitionLevels: number[] | undefined
-  repetitionLevels: number[]
+  definitionLevels: number[] | Uint8Array | undefined
+  repetitionLevels: number[] | Uint8Array
   dataPage: DecodedArray
 }
 
@@ -569,6 +571,7 @@ export interface ColumnDecoder {
   parsers: ParquetParsers
   compressors?: Compressors
   utf8?: boolean
+  flatFixedLenByteArray?: boolean
 }
 
 export interface RowGroupSelect {
