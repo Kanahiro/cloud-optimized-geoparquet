@@ -22,6 +22,7 @@ import {
 import {
   appendGeoArrowLeaves,
   appendProgressiveLeaves,
+  vertexTriples,
   type ProgressiveLeaves,
   appendWkb,
   geoArrowLayout,
@@ -709,10 +710,15 @@ export class CogpReader {
         ...pagePlan,
         usePageIndex: false,
         useOffsetIndex: true,
+        // Vertices arrive as contiguous bytes instead of one array per vertex.
+        flatFixedLenByteArray: progressive,
         onColumnView: ({ view }: { view: ParquetColumnView }) => {
           // A progressive vertex is one leaf; quantized x and y are two.
-          const x = progressive ? view.leaves[0] : view.leaves.find(leaf => leaf.pathInSchema.at(-1) === 'x');
-          const y = progressive ? x : view.leaves.find(leaf => leaf.pathInSchema.at(-1) === 'y');
+          const vertices = progressive ? view.leaves[0] : undefined;
+          const x = vertices
+            ? { ...vertices, pages: vertices.pages.map(page => ({ ...page, values: vertexTriples(page.values) })) }
+            : view.leaves.find(leaf => leaf.pathInSchema.at(-1) === 'x');
+          const y = vertices ? x : view.leaves.find(leaf => leaf.pathInSchema.at(-1) === 'y');
           // The physical schema was validated when the reader was opened.
           if (!x || !y) throw new Error(`selected overview LoD \`${lod}\` has no leaves`);
           const maxDefinitionLevel = getMaxDefinitionLevel(x.schemaPath);

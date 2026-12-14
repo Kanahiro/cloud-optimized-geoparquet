@@ -2,26 +2,25 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { CogpReader } from '../dist/index.js';
-import { appendProgressiveLeaves, GeometryBuilder } from '../dist/geometry.js';
+import { appendProgressiveLeaves, GeometryBuilder, vertexTriples } from '../dist/geometry.js';
 import { readRecords } from './helpers.mjs';
 
 // A column-view leaf for one row from per-page [values, definitionLevels, repetitionLevels].
 function leaf(pages) {
   let event = 0, value = 0;
   const indexed = pages.map(([values, definitionLevels, repetitionLevels]) => {
-    const page = { values, definitionLevels, repetitionLevels,
+    const page = { values: triples(values), definitionLevels, repetitionLevels,
       eventStart: event, eventEnd: event + repetitionLevels.length, valueStart: value };
     event = page.eventEnd; value += values.length;
     return page;
   });
   return { rowStart: 0, rowOffsets: [0, event], valueOffsets: [0, value], pages: indexed };
 }
-// A stored vertex: little-endian gap, zigzag x, zigzag y.
-const vertex = ([gap, x, y]) =>
-  new Uint8Array(Int32Array.of(gap, (x << 1) ^ (x >> 31), (y << 1) ^ (y >> 31)).buffer);
+// Stored vertices: gap, zigzag x, zigzag y each.
+const triples = vertices => Int32Array.from(vertices.flatMap(([gap, x, y]) => [gap, (x << 1) ^ (x >> 31), (y << 1) ^ (y >> 31)]));
 // One LoD of a row: its vertices as [gap, x, y], with the levels of its events.
 function lod(vertices, definitionLevels, repetitionLevels, maxDefinitionLevel) {
-  return { vertices: leaf([[vertices.map(vertex), definitionLevels, repetitionLevels]]), maxDefinitionLevel };
+  return { vertices: leaf([[vertices, definitionLevels, repetitionLevels]]), maxDefinitionLevel };
 }
 function decode(type, depth, chain) {
   const builder = new GeometryBuilder(true);
@@ -58,12 +57,23 @@ test('each LoD inserts its vertices into the geometry of its base', () => {
 });
 
 test('a row continues across the pages of its leaf', () => {
-  const values = refined.vertices.pages[0].values, levels = [0, 3, 2, 3, 3, 1, 3, 3];
+  const values = [[1, 5, -3], [2, -10, 0], [0, 4, -6], [0, 2, 0], [0, 0, 2], [0, 14, -6], [0, 5, 0], [0, 0, 5]];
+  const levels = [0, 3, 2, 3, 3, 1, 3, 3];
   for (const at of [1, 4, 7]) {
     const paged = { maxDefinitionLevel: 4, vertices: leaf([
       [values.slice(0, at), [], levels.slice(0, at)], [values.slice(at), [], levels.slice(at)]]) };
     assert.deepEqual(decode(6, 3, [triangle, paged, hole]), decode(6, 3, [triangle, refined, hole]));
   }
+});
+
+test('vertices are read from contiguous bytes or from one array per vertex', () => {
+  const bytes = new Uint8Array(Int32Array.of(1, 10, 5, 0, 3, 4).buffer);
+  const expected = [1, 10, 5, 0, 3, 4];
+  assert.deepEqual([...vertexTriples(bytes)], expected);
+  assert.deepEqual([...vertexTriples(new Uint8Array([0, ...bytes]).subarray(1))], expected);
+  assert.deepEqual([...vertexTriples([bytes.subarray(0, 12), bytes.subarray(12)])], expected);
+  assert.throws(() => vertexTriples(bytes.subarray(0, 11)), /12-byte/);
+  assert.throws(() => vertexTriples([bytes.subarray(0, 11)]), /12-byte/);
 });
 
 test('lines are refined without closing them', () => {

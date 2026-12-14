@@ -316,19 +316,48 @@ class LeafCursor {
     this.repetition = event === 0 ? 0 : this.page.repetitionLevels[index]!;
   }
 
-  take(): Uint8Array {
-    return this.page.values[this.value++] as Uint8Array;
+  /** Index in `triples` of the row's next vertex. */
+  take(): number {
+    return 3 * this.value++;
+  }
+
+  get triples(): Int32Array {
+    return this.page.values as Int32Array;
   }
 }
 
-/** One LoD of a `progressive_geoarrow` chain as its hyparquet column leaf of 12-byte vertices. */
+/**
+ * One LoD of a `progressive_geoarrow` chain as its hyparquet column leaf. The
+ * values of each page are `vertexTriples`: gap, zigzag x, zigzag y per vertex.
+ */
 export interface ProgressiveLeaves {
   vertices: LevelLeaf;
   maxDefinitionLevel: number;
 }
 
-const int32 = (bytes: Uint8Array, at: number) =>
-  bytes[at]! | bytes[at + 1]! << 8 | bytes[at + 2]! << 16 | bytes[at + 3]! << 24;
+/**
+ * The 12-byte vertices of a page as int32 triples. hyparquet yields
+ * byte-stream-split pages as contiguous bytes (`flatFixedLenByteArray`), which
+ * are viewed in place, and other encodings as one Uint8Array per vertex.
+ */
+export function vertexTriples(values: ArrayLike<unknown>): Int32Array {
+  // ponytail: int32 views assume a little-endian host, as hyparquet does.
+  if (values instanceof Uint8Array) {
+    if (values.length % 12) throw new Error('progressive_geoarrow vertices must be 12-byte values');
+    return values.byteOffset % 4 ? new Int32Array(values.slice().buffer)
+      : new Int32Array(values.buffer, values.byteOffset, values.length / 4);
+  }
+  const bytes = new Uint8Array(values.length * 12);
+  for (let i = 0; i < values.length; i++) {
+    const vertex = values[i];
+    if (!(vertex instanceof Uint8Array) || vertex.length !== 12) {
+      throw new Error('progressive_geoarrow vertices must be 12-byte values');
+    }
+    bytes.set(vertex, i * 12);
+  }
+  return new Int32Array(bytes.buffer);
+}
+
 const unzigzag = (z: number) => (z >>> 1) ^ -(z & 1);
 
 // Module-scope scratch for `appendProgressiveLeaves`, which runs once per row:
@@ -397,13 +426,13 @@ export function appendProgressiveLeaves(builder: GeometryBuilder, type: Geometry
         if (definition !== full && left === 0) throw new Error('progressive_geoarrow overview has an empty part');
       }
       if (definition !== full) continue;
-      const vertex = cursor.take();
-      const gap = int32(vertex, 0);
+      const at = cursor.take(), triples = cursor.triples;
+      const gap = triples[at]!;
       if (gap < 0 || gap > left) throw new Error('progressive_geoarrow overview gap exceeds the existing vertices');
       left -= gap;
       for (let i = 0; i < gap; i++) { px = nextX[out] = rowX[source]!; py = nextY[out++] = rowY[source++]!; }
-      px = nextX[out] = px + unzigzag(int32(vertex, 4));
-      py = nextY[out++] = py + unzigzag(int32(vertex, 8));
+      px = nextX[out] = px + unzigzag(triples[at + 1]!);
+      py = nextY[out++] = py + unzigzag(triples[at + 2]!);
     }
     finishPart();
     if (polygon + 1 < polygonParts.length || partInPolygon < (polygonParts[polygon] ?? 0)) {
