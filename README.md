@@ -240,7 +240,7 @@ A proof-of-concept exploring this layout exists at [Kanahiro/yosegi](https://git
 
 ## License
 
-The contents of [`SPEC.md`](./SPEC.md) are licensed under [Creative Commons
+The contents of [`SPEC.md`](./SPEC.md) and [`encodings/quantized-geoarrow.md`](./encodings/quantized-geoarrow.md) are licensed under [Creative Commons
 Attribution 4.0 International (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/).
 See [`LICENSE-SPEC`](./LICENSE-SPEC) for details.
 

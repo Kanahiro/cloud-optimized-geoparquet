@@ -150,8 +150,12 @@ function encodeGeometry(
       if (mvtType === 3 && (firstRing === lastRing
         || !partIntersectsTile(column, projection, ro[firstRing]!, ro[lastRing]!))) continue;
       for (let r = firstRing; r < lastRing; r++) {
-        if (mvtType === 3) writePolygonRing(commands, column, projection, cursor, ro[r]!, ro[r + 1]!, r === firstRing);
-        else if (partIntersectsTile(column, projection, ro[r]!, ro[r + 1]!)) {
+        if (mvtType === 3) {
+          const before = commands.length;
+          writePolygonRing(commands, column, projection, cursor, ro[r]!, ro[r + 1]!, r === firstRing);
+          // Skip interior holes if the exterior ring clipped away.
+          if (r === firstRing && commands.length === before) break;
+        } else if (partIntersectsTile(column, projection, ro[r]!, ro[r + 1]!)) {
           writeLine(commands, column, projection, cursor, ro[r]!, ro[r + 1]!);
         }
       }

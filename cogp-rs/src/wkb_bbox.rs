@@ -157,7 +157,7 @@ pub(crate) fn bounds_from_wkb(bytes: &[u8]) -> Result<(Bounds, GeomKind)> {
     let mut cur = Cursor::new(bytes);
     let mut bounds = Bounds::from_xy(Bbox::empty());
     let mut kind = GeomKind::Point;
-    read_geom(&mut cur, &mut bounds, &mut kind, 0)?;
+    read_geom(&mut cur, &mut bounds, &mut kind, 0, None)?;
     Ok((bounds, kind))
 }
 
@@ -189,6 +189,7 @@ fn read_geom<R: Read>(
     bounds: &mut Bounds,
     kind: &mut GeomKind,
     depth: usize,
+    expected_type: Option<u32>,
 ) -> Result<()> {
     anyhow::ensure!(depth < 64, "WKB nesting exceeds 64 levels");
     let order = cur.read_u8()?;
@@ -199,6 +200,12 @@ fn read_geom<R: Read>(
     };
     let has_srid = (raw_type & 0x20000000) != 0;
     let geom_type = (raw_type & 0xFFFF) % 1000;
+    if let Some(expected) = expected_type {
+        anyhow::ensure!(
+            geom_type == expected,
+            "unexpected WKB child type {geom_type} (expected {expected})"
+        );
+    }
 
     if has_srid {
         match order {
@@ -230,9 +237,10 @@ fn read_geom<R: Read>(
         2 => read_linestring(cur, order, axes, bounds)?,
         3 => read_polygon(cur, order, axes, bounds)?,
         4..=7 => {
+            let child_expected = (geom_type != 7).then_some(geom_type - 3);
             let n = read_u32(cur, order)?;
             for _ in 0..n {
-                read_geom(cur, bounds, kind, depth + 1)?;
+                read_geom(cur, bounds, kind, depth + 1, child_expected)?;
             }
         }
         t => bail!("unsupported WKB geometry type: {t}"),
@@ -259,7 +267,11 @@ fn read_point<R: Read>(
         1 => cur.read_f64::<LittleEndian>(),
         _ => unreachable!(),
     };
-    bounds.xy.add(read()?, read()?);
+    let x = read()?;
+    let y = read()?;
+    if x.is_finite() && y.is_finite() {
+        bounds.xy.add(x, y);
+    }
     for (present, range) in [(axes.0, &mut bounds.z), (axes.1, &mut bounds.m)] {
         if present {
             let value = read()?;
@@ -535,5 +547,22 @@ mod tests {
     #[test]
     fn kind_from_wkb_short_input_errors() {
         assert!(kind_from_wkb(&[1, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn ignores_non_finite_xy() {
+        let mp = Wkb::new(4)
+            .u32(2)
+            .bytes(&point_le(f64::INFINITY, 5.0))
+            .bytes(&point_le(1.0, 2.0))
+            .done();
+        let (bbox, _) = bbox_from_wkb(&mp).unwrap();
+        assert_eq!(bbox, Bbox::new(1.0, 2.0, 1.0, 2.0));
+    }
+
+    #[test]
+    fn rejects_mismatched_multi_child_type() {
+        let mp = Wkb::new(4).u32(1).bytes(&Wkb::new(2).u32(0).done()).done();
+        assert!(bbox_from_wkb(&mp).is_err());
     }
 }

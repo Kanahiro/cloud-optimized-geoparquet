@@ -2,6 +2,8 @@
 
 Use [Cloud Optimized GeoParquet](https://github.com/Kanahiro/cloud-optimized-geoparquet) as a MapLibre GL JS vector source. The adapter reads COGP in a worker and produces vector tiles in the browser.
 
+Implements spec `spec-v3.0.0`.
+
 ```sh
 npm install @cogp/maplibre maplibre-gl
 ```

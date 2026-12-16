@@ -36,6 +36,20 @@ worker.addEventListener('message', (e: MessageEvent<WorkerResponse>) => {
   }
 });
 
+const rejectAll = (reason: Error) => {
+  for (const [id, p] of pending) {
+    pending.delete(id);
+    p.cleanup();
+    p.reject(reason);
+  }
+};
+worker.addEventListener('error', (e) => {
+  rejectAll(new Error(e.message || 'COGP worker failed'));
+});
+worker.addEventListener('messageerror', () => {
+  rejectAll(new Error('COGP worker returned an unreadable message'));
+});
+
 function call<T>(payload: WorkerEnvelope['payload'], signal?: AbortSignal): Promise<T> {
   const id = ++nextId;
   return new Promise<T>((resolve, reject) => {

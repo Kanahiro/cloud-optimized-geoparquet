@@ -301,55 +301,67 @@ function pageAt(leaf: LevelLeaf, event: number): number {
  */
 export function appendWkb(builder: GeometryBuilder, bytes: Uint8Array | null | undefined): void {
   if (!bytes) { builder.startRow(0); return; }
-  // Called once per row: keep parser state in module scope.
-  // Values decoded from one Parquet page share a buffer; reuse its view.
-  if (view.buffer !== bytes.buffer) view = new DataView(bytes.buffer);
+  // Called once per row: keep parser state in module scope during the call,
+  // and cache the DataView on the builder so module scope retains no buffers.
+  const cached = (builder as GeometryBuilder & { _wkbView?: DataView })._wkbView;
+  if (cached?.buffer === bytes.buffer) {
+    view = cached;
+  } else {
+    view = new DataView(bytes.buffer);
+    (builder as GeometryBuilder & { _wkbView?: DataView })._wkbView = view;
+  }
   offset = bytes.byteOffset;
   end = offset + bytes.byteLength;
   target = builder;
-  const type = header();
-  const little = headerLittle;
-  const stride = headerStride;
-  switch (type) {
-    case 1: {
-      builder.startRow(1);
-      if (offset + stride > end) throw new RangeError('invalid WKB: truncated coordinate');
-      if (!emptyPoint(little)) { builder.startPolygon(); builder.startRing(); position(little); }
-      offset += stride;
-      break;
-    }
-    case 2: builder.startRow(2); builder.startPolygon(); line(little, stride); break;
-    case 3: builder.startRow(3); builder.startPolygon(); rings(little, stride); break;
-    case 4: {
-      builder.startRow(4); builder.startPolygon(); builder.startRing();
-      for (let n = uint32(little); n > 0; n--) {
-        expect(header(), 1);
-        if (offset + headerStride > end) throw new RangeError('invalid WKB: truncated coordinate');
-        if (!emptyPoint(headerLittle)) position(headerLittle);
-        offset += headerStride;
+  try {
+    const type = header();
+    const little = headerLittle;
+    const stride = headerStride;
+    switch (type) {
+      case 1: {
+        builder.startRow(1);
+        if (offset + stride > end) throw new RangeError('invalid WKB: truncated coordinate');
+        if (!emptyPoint(little)) { builder.startPolygon(); builder.startRing(); position(little); }
+        offset += stride;
+        break;
       }
-      break;
-    }
-    case 5: {
-      builder.startRow(5); builder.startPolygon();
-      for (let n = uint32(little); n > 0; n--) { expect(header(), 2); line(headerLittle, headerStride); }
-      break;
-    }
-    case 6: {
-      builder.startRow(6);
-      for (let n = uint32(little); n > 0; n--) {
-        expect(header(), 3);
-        builder.startPolygon();
-        rings(headerLittle, headerStride);
+      case 2: builder.startRow(2); builder.startPolygon(); line(little, stride); break;
+      case 3: builder.startRow(3); builder.startPolygon(); rings(little, stride); break;
+      case 4: {
+        builder.startRow(4); builder.startPolygon(); builder.startRing();
+        for (let n = uint32(little); n > 0; n--) {
+          expect(header(), 1);
+          if (offset + headerStride > end) throw new RangeError('invalid WKB: truncated coordinate');
+          if (!emptyPoint(headerLittle)) position(headerLittle);
+          offset += headerStride;
+        }
+        break;
       }
-      break;
+      case 5: {
+        builder.startRow(5); builder.startPolygon();
+        for (let n = uint32(little); n > 0; n--) { expect(header(), 2); line(headerLittle, headerStride); }
+        break;
+      }
+      case 6: {
+        builder.startRow(6);
+        for (let n = uint32(little); n > 0; n--) {
+          expect(header(), 3);
+          builder.startPolygon();
+          rings(headerLittle, headerStride);
+        }
+        break;
+      }
+      default: throw new Error(`unsupported WKB geometry type ${type}`);
     }
-    default: throw new Error(`unsupported WKB geometry type ${type}`);
+    if (offset !== end) throw new Error('invalid WKB: trailing bytes');
+  } finally {
+    view = EMPTY_VIEW;
+    target = undefined!;
   }
-  if (offset !== end) throw new Error('invalid WKB: trailing bytes');
 }
 
-let view: DataView = new DataView(new ArrayBuffer(0));
+const EMPTY_VIEW = new DataView(new ArrayBuffer(0));
+let view: DataView = EMPTY_VIEW;
 let offset = 0;
 let end = 0;
 let target: GeometryBuilder;

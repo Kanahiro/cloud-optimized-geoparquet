@@ -19,7 +19,9 @@ export interface GeoArrowOptions {
   crs?: unknown;
 }
 
+const INT64_MIN = -(2n ** 63n);
 const INT64_MAX = 2n ** 63n - 1n;
+const UINT64_MAX = 2n ** 64n - 1n;
 const INT32_MAX = 0x7fff_ffff;
 const textEncoder = new TextEncoder();
 
@@ -163,18 +165,21 @@ function propertyColumn(name: string, values: ArrayLike<unknown>): ArrowColumn {
   let kind: ValueKind | undefined;
   let negative = false;
   let exceedsInt64 = false;
+  let outOf64BitRange = false;
   for (let i = 0; i < length; i++) {
     const value = values[i];
     if (value === null || value === undefined) continue;
     const next = valueKind(value);
     if (next === 'bigint') {
-      negative ||= (value as bigint) < 0n;
-      exceedsInt64 ||= (value as bigint) > INT64_MAX;
+      const n = value as bigint;
+      negative ||= n < 0n;
+      exceedsInt64 ||= n > INT64_MAX;
+      outOf64BitRange ||= n < INT64_MIN || n > UINT64_MAX;
     }
     kind = kind === undefined || kind === next ? next : 'other';
   }
   // bigints outside both int64 and uint64 cannot share one integer type.
-  if (kind === 'bigint' && negative && exceedsInt64) kind = 'other';
+  if (kind === 'bigint' && (outOf64BitRange || (negative && exceedsInt64))) kind = 'other';
   const isValid = (i: number): boolean => {
     const value = values[i];
     if (value === null || value === undefined) return false;

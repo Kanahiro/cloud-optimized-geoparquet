@@ -153,44 +153,21 @@ pub fn check(path: &Path) -> Result<Report> {
     if let Some(overviews) = geo.lod.as_ref().and_then(|lod| lod.overviews.as_ref()) {
         report.overview_encoding = Some(overviews.encoding.clone());
         report.overviews_validated = overviews.is_supported();
-        if overviews.column == primary {
-            errors.push("overview column must differ from primary geometry".into());
+        let arrow_fields = parquet_to_arrow_schema(file_meta.schema_descr(), kv);
+        match &arrow_fields {
+            Ok(schema) => validate_overviews_metadata(
+                overviews,
+                primary,
+                &primary_col.geometry_types,
+                schema.fields(),
+                file_meta.schema_descr(),
+                errors,
+            ),
+            Err(error) => {
+                errors.push(format!("cannot decode Arrow schema: {error}"));
+            }
         }
-        let root = file_meta.schema_descr().root_schema();
-        if !root
-            .get_fields()
-            .iter()
-            .any(|field| field.name() == overviews.column)
-        {
-            errors.push(format!(
-                "declared overview column `{}` is missing",
-                overviews.column
-            ));
-        }
-        if overviews.is_supported() {
-            if !matches!(
-                geometry_family(&primary_col.geometry_types),
-                Some(GeometryFamily::Line | GeometryFamily::Polygon)
-            ) {
-                errors.push("overviews require one Line or Polygon geometry family".into());
-            }
-            for lod in overviews.lods.values() {
-                if let Ok(quantization) = lod.quantization() {
-                    if geometry_family(&[quantization.geometry_type])
-                        != geometry_family(&primary_col.geometry_types)
-                    {
-                        errors.push(
-                            "overview geometry_type must match primary geometry family".into(),
-                        );
-                    }
-                }
-            }
-            match parquet_to_arrow_schema(metadata.file_metadata().schema_descr(), kv) {
-                Ok(schema) => validate_overviews_schema(schema.fields(), overviews, errors),
-                Err(error) => errors.push(format!("cannot decode Arrow schema: {error}")),
-            }
-            validate_standard_lists(file_meta.schema_descr(), &overviews.column, errors);
-        } else {
+        if !overviews.is_supported() {
             warnings.push(format!(
                 "overview encoding `{}` is not supported by this validator; its representation was not validated",
                 overviews.encoding
@@ -273,6 +250,48 @@ pub fn check(path: &Path) -> Result<Report> {
         }
     }
     Ok(report)
+}
+
+/// Validate overview metadata, column existence, geometry family, and schema.
+pub(crate) fn validate_overviews_metadata(
+    overviews: &OverviewsMeta,
+    primary_column: &str,
+    primary_types: &[String],
+    arrow_fields: &Fields,
+    schema_descr: &parquet::schema::types::SchemaDescPtr,
+    errors: &mut Vec<String>,
+) {
+    if overviews.column == primary_column {
+        errors.push("overview column must differ from primary geometry".into());
+    }
+    if !arrow_fields
+        .iter()
+        .any(|field| field.name() == overviews.column)
+    {
+        errors.push(format!(
+            "declared overview column `{}` is missing",
+            overviews.column
+        ));
+    }
+    if !overviews.is_supported() {
+        return;
+    }
+    let family = geometry_family(primary_types);
+    if !matches!(family, Some(GeometryFamily::Line | GeometryFamily::Polygon)) {
+        errors.push("overviews require one Line or Polygon geometry family".into());
+    }
+    for lod in overviews.lods.values() {
+        match lod.quantization() {
+            Ok(quantization) => {
+                if geometry_family(&[quantization.geometry_type]) != family {
+                    errors.push("overview geometry_type must match primary geometry family".into());
+                }
+            }
+            Err(error) => errors.push(error.to_string()),
+        }
+    }
+    validate_overviews_schema(arrow_fields, overviews, errors);
+    validate_standard_lists(schema_descr, &overviews.column, errors);
 }
 
 /// Validate every overview coordinate and part without reading primary WKB pages.

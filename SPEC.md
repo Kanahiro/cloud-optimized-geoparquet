@@ -20,7 +20,7 @@ The key words "MUST", "MUST NOT", "SHOULD", "SHOULD NOT", and "MAY" in this docu
 
 A file using this extension MUST conform to its declared [GeoParquet version](https://geoparquet.org/releases/).
 
-Features MUST be assigned to ordered detail levels, from coarse to fine. A level represents the features selected for display at a nominal rendering resolution. Earlier levels should provide a useful view of the dataset; later levels may add features that the producer has deferred at coarser resolutions.
+Features MUST be assigned to ordered detail levels, from coarse to fine. A level represents the features selected for display at a nominal rendering resolution. Earlier levels SHOULD provide a useful view of the dataset; later levels MAY add features that the producer has deferred at coarser resolutions.
 
 Each input row MUST be stored exactly once. Applying this layout MUST NOT simplify, aggregate, or otherwise change its primary geometry or source attribute values. Derived rendering geometries are stored in the column referenced by `geo.lod.overviews.column`. The extension reserves no data column name.
 
@@ -134,7 +134,7 @@ For a file containing `N` row groups:
 * Each `row_group_end` MUST satisfy `0 <= row_group_end < N`.
 * Boundaries MUST be non-decreasing.
 * The final boundary MUST equal `N - 1`.
-* Empty files MUST omit this extension. A non-empty file MAY declare a single level covering all its row groups.
+* Empty files (zero rows or zero row groups) MUST omit this extension. A non-empty file MAY declare a single level covering all its row groups.
 
 Boundaries refer to this file's footer, not to row numbers, byte offsets, or row groups in another file. Partitioned datasets apply the extension independently to each file; this draft does not define a dataset-wide level index.
 
@@ -161,15 +161,15 @@ Readers that do not support this extension can ignore `lod` and read the file as
 
 Readers that do not implement overviews, or do not support the declared encoding, read the lossless primary geometry. An unsupported encoding is not invalid LoD metadata: readers MAY still use valid level boundaries for feature selection. Readers MUST NOT decode an unsupported encoding as though it were a supported one.
 
-Readers MUST ignore unrecognized fields within `lod`.
+Readers MUST ignore unrecognized fields within `lod` and its nested objects.
 
 ### Version
 
 `version` identifies the revision of this extension, independently of the GeoParquet version declared in `geo.version`. A change that an existing reader can safely ignore, such as a new optional field or overview encoding, increments MINOR or PATCH. A change to the meaning of the fields a reader relies on to select row groups or rendering geometries increments MAJOR.
 
-Readers MUST NOT use `lod` to exclude row groups or to select overviews when `version` has a MAJOR number they do not implement, or is not of the form `MAJOR.MINOR.PATCH`. They MAY read such a file as ordinary GeoParquet. Readers MUST accept a higher MINOR or PATCH number than the one they implement.
+Readers MUST NOT use `lod` to exclude row groups or to select overviews when `version` has a MAJOR number they do not implement, or (except for a missing `version` on pre-`3.0.0` files, see below) is not of the form `MAJOR.MINOR.PATCH`. They MAY read such a file as ordinary GeoParquet. Readers MUST accept a higher MINOR or PATCH number than the one they implement.
 
-`3.0.0` is the first version to carry this field; the layout is otherwise that of `2.0.0`. Files written before it have no `version`. Readers SHOULD accept a missing `version`, and validators SHOULD report it.
+`3.0.0` is the first version to carry this field; the layout is otherwise that of `2.0.0`. Files written before it have no `version`. Readers SHOULD accept a missing `version`, and validators SHOULD report it as a warning.
 
 ## Reader behavior
 
@@ -193,7 +193,7 @@ primary bbox predicate.
 
 One possible level-selection policy is to choose the finest level whose `resolution` is greater than or equal to the target. Clamp to the first level when the target is coarser than every level, and to the last when it is finer than every level. With the example above, a target of 250 CRS units selects the level with `resolution: 1000`; a target of 100 CRS units selects the level with `resolution: 100`. Applications may choose a finer level when visual completeness matters more than transfer cost.
 
-A prefix is a partial feature selection. Readers MUST NOT treat it as a complete query result unless the selected prefix includes every row group that could contribute to that query. Analytical operations such as counts, sums, and spatial joins must consider all potentially matching row groups, independently of display resolution. Coarse prefixes are not statistically representative samples.
+A prefix is a partial feature selection. Readers MUST NOT treat it as a complete query result unless the selected prefix includes every row group that could contribute to that query. Analytical operations such as counts, sums, and spatial joins MUST consider all potentially matching row groups, independently of display resolution. Coarse prefixes are not statistically representative samples.
 
 Reading a prefix of row groups does not mean downloading a standalone prefix of the file's bytes. The complete Parquet footer is still needed, and column projection and spatial pruning may produce multiple range requests. An ordinary reader can ignore the extension and read the complete table; the extension does not guarantee that such a reader will visit row groups in order.
 
@@ -203,9 +203,9 @@ The assignment of features to levels is intentionally producer-defined. Point da
 
 Producers SHOULD distribute coarse-level features across the dataset's spatial extent where that is meaningful. Merely moving one spatial corner of a globally sorted dataset into the first level rarely provides a useful overview. Features that cannot be assigned a meaningful display scale, such as null or empty geometries, MUST still be preserved and can be assigned to the final level.
 
-Producers SHOULD keep early row groups small enough for responsive initial access and provide spatial statistics appropriate to the GeoParquet version. GeoParquet 1.1 bbox covering statistics and GeoParquet 2.0 native geospatial statistics can support spatial pruning. Page indexes can refine access further. Readers must use conservative pruning and handle unavailable statistics without discarding potential matches.
+Producers SHOULD keep early row groups small enough for responsive initial access and provide spatial statistics appropriate to the GeoParquet version. GeoParquet 1.1 bbox covering statistics and GeoParquet 2.0 native geospatial statistics can support spatial pruning. Page indexes can refine access further. Readers MUST use conservative pruning and handle unavailable statistics without discarding potential matches.
 
-No compression codec, row group size, page size, thinning algorithm, or spatial ordering algorithm is required. These choices depend on the dataset and expected access pattern. Coarse-to-fine ordering can reduce locality across levels compared with a single global spatial sort, so producers should measure both progressive rendering and full-resolution spatial queries.
+No compression codec, row group size, page size, thinning algorithm, or spatial ordering algorithm is required. These choices depend on the dataset and expected access pattern. Coarse-to-fine ordering can reduce locality across levels compared with a single global spatial sort, so producers SHOULD measure both progressive rendering and full-resolution spatial queries.
 
 Feature selection reduces the number of features fetched at coarse scales. Without overviews, a large detailed polygon can still dominate transfer and decoding cost. Scale-appropriate simplified rendering geometries address this per-feature cost. Line- and Polygon-family producers SHOULD provide them.
 

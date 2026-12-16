@@ -102,41 +102,13 @@ impl Reader {
             .map(|column| column.geometry_types.as_slice())
             .unwrap_or_default();
         if let Some(overviews) = &lod_meta.overviews {
-            if overviews.column == geo_meta.primary_column {
-                bail!("overview column must differ from primary geometry");
-            }
-            if arrow_meta
-                .schema()
-                .field_with_name(overviews.column.as_str())
-                .is_err()
-            {
-                bail!(
-                    "file is missing declared overview column `{}`",
-                    overviews.column
-                );
-            }
-        }
-        if let Some(overviews) = lod_meta.overviews.as_ref().filter(|o| o.is_supported()) {
-            let family = geometry_family(primary_types);
-            if !matches!(family, Some(GeometryFamily::Line | GeometryFamily::Polygon)) {
-                bail!(
-                    "overviews require a Line or Polygon family; points must not declare overviews"
-                );
-            }
-            for lod in overviews.lods.values() {
-                if geometry_family(&[lod.quantization()?.geometry_type]) != family {
-                    bail!("overview geometry_type must match primary geometry family");
-                }
-            }
             let mut errors = Vec::new();
-            crate::validate::validate_overviews_schema(
-                arrow_meta.schema().fields(),
+            crate::validate::validate_overviews_metadata(
                 overviews,
-                &mut errors,
-            );
-            crate::validate::validate_standard_lists(
+                &geo_meta.primary_column,
+                primary_types,
+                arrow_meta.schema().fields(),
                 arrow_meta.metadata().file_metadata().schema_descr(),
-                &overviews.column,
                 &mut errors,
             );
             if !errors.is_empty() {
@@ -281,12 +253,14 @@ impl Reader {
             let dmin = |idx: usize| -> Option<f64> {
                 match rg.column(idx).statistics()? {
                     Statistics::Double(s) => s.min_opt().copied(),
+                    Statistics::Float(s) => s.min_opt().map(|&v| f64::from(v)),
                     _ => None,
                 }
             };
             let dmax = |idx: usize| -> Option<f64> {
                 match rg.column(idx).statistics()? {
                     Statistics::Double(s) => s.max_opt().copied(),
+                    Statistics::Float(s) => s.max_opt().map(|&v| f64::from(v)),
                     _ => None,
                 }
             };

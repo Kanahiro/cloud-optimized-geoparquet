@@ -177,21 +177,35 @@ fn prune_pages(
     offset: &OffsetIndexMetaData,
     query: [f64; 4],
 ) {
-    let ColumnIndexMetaData::DOUBLE(column) = column else {
-        return;
+    enum Values<'a> {
+        Double(&'a [f64], &'a [f64]),
+        Float(&'a [f32], &'a [f32]),
+    }
+    let (null_pages, values) = match column {
+        ColumnIndexMetaData::DOUBLE(c) => (
+            c.null_pages(),
+            Values::Double(c.min_values(), c.max_values()),
+        ),
+        ColumnIndexMetaData::FLOAT(c) => (
+            c.null_pages(),
+            Values::Float(c.min_values(), c.max_values()),
+        ),
+        _ => return,
     };
     let locations = offset.page_locations();
-    let page_count = column
-        .min_values()
-        .len()
-        .min(column.max_values().len())
-        .min(locations.len());
+    let (min_len, max_len) = match values {
+        Values::Double(mins, maxs) => (mins.len(), maxs.len()),
+        Values::Float(mins, maxs) => (mins.len(), maxs.len()),
+    };
+    let page_count = min_len.min(max_len).min(locations.len());
     for page_index in 0..page_count {
-        if column.is_null_page(page_index) {
+        if null_pages.get(page_index).copied().unwrap_or(false) {
             continue;
         }
-        let min = column.min_values()[page_index];
-        let max = column.max_values()[page_index];
+        let (min, max) = match values {
+            Values::Double(mins, maxs) => (mins[page_index], maxs[page_index]),
+            Values::Float(mins, maxs) => (f64::from(mins[page_index]), f64::from(maxs[page_index])),
+        };
         if !request.leaf.misses(min, max, query) {
             continue;
         }
