@@ -1065,10 +1065,11 @@ fn with_geometry_types(
     let mut read_fields = Vec::new();
     let mut output_fields = Vec::new();
     let mut wkb_columns = WkbColumns::default();
-    for (field, parquet_field) in meta.schema().fields().iter().zip(parquet_schema.fields()) {
+    for field in meta.schema().fields() {
         let name = field.name();
+        let parquet_field = parquet_schema.field_with_name(name).ok();
         let column = &geo["columns"][name];
-        let native = is_native_geometry(parquet_field);
+        let native = parquet_field.is_some_and(is_native_geometry);
         // Request offsets for WKB so every pass uses the same binary representation.
         // Use 64-bit offsets because a view batch can refer to multiple buffers.
         let data_type = if (native || column["encoding"] == "WKB")
@@ -1081,7 +1082,9 @@ fn with_geometry_types(
         let mut geoarrow = None;
         let extension = match version {
             GeoParquetVersion::V1_1 => None,
-            GeoParquetVersion::V2_0 if native => parquet_field.metadata().get(METADATA).cloned(),
+            GeoParquetVersion::V2_0 if native => {
+                parquet_field.and_then(|f| f.metadata().get(METADATA).cloned())
+            }
             GeoParquetVersion::V2_0 if column.is_object() => {
                 let encoding = column["encoding"].as_str().unwrap_or_default();
                 let binary = matches!(data_type, DataType::Binary | DataType::LargeBinary);
@@ -2087,7 +2090,8 @@ fn thin_cells(
         hash = hash.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
         (hash as usize) & mask
     };
-    let mut partitions: Vec<Vec<u32>> = (0..partition_count).map(|_| Vec::new()).collect();
+    let mut partitions: Vec<Vec<(u32, (i64, i64))>> =
+        (0..partition_count).map(|_| Vec::new()).collect();
 
     for (level_i, prec) in resolutions.iter().enumerate().take(last_level) {
         let level = level_i as u16;
@@ -2101,19 +2105,21 @@ fn thin_cells(
         }
         let pitch = *prec * pitch_factor;
         let mut counts = vec![0usize; partition_count];
+        let mut active = Vec::new();
         for row in 0..kinds.len() {
             if involved(row) {
-                counts[partition(point_cell_key(&bboxes[row], pitch))] += 1;
+                let key = point_cell_key(&bboxes[row], pitch);
+                let part = partition(key);
+                counts[part] += 1;
+                active.push((row as u32, key, part));
             }
         }
         for (rows, count) in partitions.iter_mut().zip(counts) {
             rows.clear();
             rows.reserve(count);
         }
-        for row in 0..kinds.len() {
-            if involved(row) {
-                partitions[partition(point_cell_key(&bboxes[row], pitch))].push(row as u32);
-            }
+        for (row, key, part) in active {
+            partitions[part].push((row, key));
         }
 
         for wave in partitions.chunks(partitions_in_flight) {
@@ -2124,7 +2130,7 @@ fn thin_cells(
                     // this level's candidates from highest priority down.
                     let mut keyed: Vec<_> = rows
                         .iter()
-                        .map(|&row| {
+                        .map(|&(row, key)| {
                             let i = row as usize;
                             let candidate = assigned[i] == level;
                             let rank = candidate.then(|| {
@@ -2134,7 +2140,7 @@ fn thin_cells(
                                     row,
                                 ))
                             });
-                            (point_cell_key(&bboxes[i], pitch), rank, row)
+                            (key, rank, row)
                         })
                         .collect();
                     keyed.sort_unstable();

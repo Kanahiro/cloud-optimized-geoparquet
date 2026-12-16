@@ -388,18 +388,15 @@ export class CogpReader {
     );
     throwIfAborted(opts.signal);
     return this.batch(runs, selected.filter(column => attributes.includes(column.name)), builder,
-      useOverview, undefined, lodMetadata);
+      useOverview, lodMetadata);
   }
 
   /** Gather the selected rows of every run into contiguous output columns. */
   private batch(runs: RunData[], attributes: SelectedColumn[], builder: GeometryBuilder | undefined,
-    useOverview: boolean, maxRows: number | undefined, lodMetadata?: OverviewLod): CogpBatch {
+    useOverview: boolean, lodMetadata?: OverviewLod): CogpBatch {
     const counts = runs.map(run => run.rows.length);
     let length = 0;
-    for (let i = 0; i < counts.length; i++) {
-      if (maxRows !== undefined) counts[i] = Math.min(counts[i]!, maxRows - length);
-      length += counts[i]!;
-    }
+    for (let i = 0; i < counts.length; i++) length += counts[i]!;
     const rowIndex = new Float64Array(length);
     let at = 0;
     runs.forEach((run, i) => {
@@ -809,7 +806,7 @@ function wkbColumnRanges(metadata: FullFileMetadata, geo: GeoMeta): ByteRange[] 
         throw new Error('WKB column chunk is missing physical offset metadata');
       }
       const start = Number(offset);
-      const end = Number(offset + size);
+      const end = Number(BigInt(offset) + BigInt(size));
       if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) {
         throw new Error('WKB column chunk offset exceeds the browser safe-integer range');
       }

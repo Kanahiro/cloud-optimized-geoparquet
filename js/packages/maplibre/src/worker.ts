@@ -10,7 +10,17 @@ const stats = new Map<string, CogpStats>();
 const controllers = new Map<number, AbortController>();
 const MAX_READERS = 8;
 const RECENT_TILES = 200;
-const zstdDecoder = Zstd.load();
+let zstdDecoder: Promise<Zstd> | undefined;
+
+function getZstd(): Promise<Zstd> {
+  if (!zstdDecoder) {
+    zstdDecoder = Zstd.load().catch(error => {
+      zstdDecoder = undefined;
+      throw error;
+    });
+  }
+  return zstdDecoder;
+}
 
 function getReader(url: string): Promise<CogpReader> {
   const existing = readers.get(url);
@@ -20,7 +30,7 @@ function getReader(url: string): Promise<CogpReader> {
     return existing;
   }
   const counters: CogpStats = { requests: 0, bytes: 0, tileMs: [] };
-  const pending = zstdDecoder.then(zstd => CogpReader.open(url, {
+  const pending = getZstd().then(zstd => CogpReader.open(url, {
     compressors: { ZSTD: input => zstd.decompress(input) },
     fetch: async (input, init) => {
       const response = await fetch(input, init);
@@ -85,10 +95,17 @@ scope.addEventListener('message', (event: MessageEvent<WorkerRequest>) => {
       }
     } catch (error) {
       const cause = error as Error;
-      // The cached footers no longer describe their files; reopen on the next tile.
+      // The cached footer no longer describes the changed file; evict affected URL(s).
       if (cause.name === 'FileChangedError') {
-        readers.clear();
-        stats.clear();
+        if (request.type === 'inspect') {
+          readers.delete(request.url);
+          stats.delete(request.url);
+        } else if (request.type === 'tile') {
+          for (const layer of request.config.layers) {
+            readers.delete(layer.url);
+            stats.delete(layer.url);
+          }
+        }
       }
       const response: WorkerResponse = {
         id: request.id, ok: false, name: cause.name ?? 'Error', error: cause.message ?? String(error),

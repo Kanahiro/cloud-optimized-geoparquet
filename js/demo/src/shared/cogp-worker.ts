@@ -32,12 +32,21 @@ const countingFetch: typeof fetch = async (input, init) => {
   return response;
 };
 let latestUrl = '';
-const zstdDecoder = Zstd.load();
+let zstdDecoder: Promise<Zstd> | undefined;
+function getZstd(): Promise<Zstd> {
+  if (!zstdDecoder) {
+    zstdDecoder = Zstd.load().catch((error) => {
+      zstdDecoder = undefined;
+      throw error;
+    });
+  }
+  return zstdDecoder;
+}
 const requestControllers = new Map<number, AbortController>();
 
 async function openDataset(url: string, signal: AbortSignal): Promise<OpenResult> {
   latestUrl = url;
-  const zstd = await zstdDecoder;
+  const zstd = await getZstd();
   signal.throwIfAborted();
   network = { requests: 0, bytes: 0 };
   const reader = await CogpReader.open(url, {

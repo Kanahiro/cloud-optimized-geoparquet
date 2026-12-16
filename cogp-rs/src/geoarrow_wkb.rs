@@ -54,7 +54,7 @@ pub fn to_wkb(array: &dyn Array, code: u32) -> Result<BinaryArray> {
             continue;
         }
         wkb.clear();
-        push_wkb(&mut wkb, array, index, code);
+        push_wkb(&mut wkb, array, index, code)?;
         total += wkb.len();
         ensure!(
             total <= i32::MAX as usize,
@@ -65,30 +65,32 @@ pub fn to_wkb(array: &dyn Array, code: u32) -> Result<BinaryArray> {
     Ok(builder.finish())
 }
 
-fn push_wkb(out: &mut Vec<u8>, array: &dyn Array, index: usize, code: u32) {
+fn push_wkb(out: &mut Vec<u8>, array: &dyn Array, index: usize, code: u32) -> Result<()> {
+    ensure!(!array.is_null(index), "GeoArrow geometry part is null");
     out.push(1); // little-endian
     out.extend_from_slice(&code.to_le_bytes());
     match code % 1000 {
-        1 => push_coordinates(out, array, index..index + 1),
+        1 => push_coordinates(out, array, index..index + 1)?,
         2 => {
-            let (coordinates, range) = children(out, array, index);
-            push_coordinates(out, coordinates, range);
+            let (coordinates, range) = children(out, array, index)?;
+            push_coordinates(out, coordinates, range)?;
         }
         3 => {
-            let (rings, range) = children(out, array, index);
+            let (rings, range) = children(out, array, index)?;
             for ring in range {
-                let (coordinates, range) = children(out, rings, ring);
-                push_coordinates(out, coordinates, range);
+                let (coordinates, range) = children(out, rings, ring)?;
+                push_coordinates(out, coordinates, range)?;
             }
         }
         // A Multi geometry holds complete geometries of its singular type.
         _ => {
-            let (parts, range) = children(out, array, index);
+            let (parts, range) = children(out, array, index)?;
             for part in range {
-                push_wkb(out, parts, part, code - 3);
+                push_wkb(out, parts, part, code - 3)?;
             }
         }
     }
+    Ok(())
 }
 
 /// The child values of one list row, after writing how many there are.
@@ -96,26 +98,30 @@ fn children<'a>(
     out: &mut Vec<u8>,
     array: &'a dyn Array,
     index: usize,
-) -> (&'a dyn Array, Range<usize>) {
+) -> Result<(&'a dyn Array, Range<usize>)> {
+    ensure!(!array.is_null(index), "GeoArrow child list is null");
     let list = array.as_list::<i32>();
     let offsets = list.value_offsets();
     let range = offsets[index] as usize..offsets[index + 1] as usize;
     out.extend_from_slice(&(range.len() as u32).to_le_bytes());
-    (list.values().as_ref(), range)
+    Ok((list.values().as_ref(), range))
 }
 
-fn push_coordinates(out: &mut Vec<u8>, array: &dyn Array, range: Range<usize>) {
-    let ordinates: Vec<&Float64Array> = array
-        .as_struct()
+fn push_coordinates(out: &mut Vec<u8>, array: &dyn Array, range: Range<usize>) -> Result<()> {
+    let coords = array.as_struct();
+    let ordinates: Vec<&Float64Array> = coords
         .columns()
         .iter()
         .map(|column| column.as_primitive::<Float64Type>())
         .collect();
     for index in range {
+        ensure!(!coords.is_null(index), "GeoArrow coordinate struct is null");
         for ordinate in &ordinates {
+            ensure!(!ordinate.is_null(index), "GeoArrow ordinate is null");
             out.extend_from_slice(&ordinate.value(index).to_le_bytes());
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -238,5 +244,13 @@ mod tests {
             None
         );
         assert_eq!(wkb_type("point", &DataType::Binary), None);
+    }
+
+    #[test]
+    fn rejects_null_child_parts() {
+        let coords = coordinates(&["x", "y"], 2);
+        let null_ring = list(coords, &[2], Some(&[false]));
+        let code = wkb_type("linestring", null_ring.data_type()).unwrap();
+        assert!(to_wkb(&null_ring, code).is_err());
     }
 }

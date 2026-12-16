@@ -35,8 +35,8 @@ impl OverviewParams {
     }
 }
 
-#[derive(Clone)]
-struct Coordinate(Vec<f64>);
+#[derive(Clone, Copy)]
+struct Coordinate([f64; 2]);
 
 #[derive(Clone)]
 struct Geometry {
@@ -125,7 +125,6 @@ pub fn quantized_overview_with_fallback(
     if !has_coordinates(&source) {
         return Ok(None);
     }
-    strip_to_xy(&mut source);
     let grid = quantization_grid(params.tolerance);
     let geometry = match build_overview(&source, params) {
         OverviewOutcome::Built(geometry) => geometry,
@@ -252,12 +251,11 @@ pub fn first_viable_level(bytes: &[u8], levels: &[OverviewParams]) -> Result<usi
     if levels.is_empty() {
         bail!("simplification profile requires at least one tolerance");
     }
-    let mut geometry = parse_complete_geometry(bytes)?;
+    let geometry = parse_complete_geometry(bytes)?;
     if !has_coordinates(&geometry) {
         // Level assignment already defers empty geometries to the final level.
         return Ok(0);
     }
-    strip_to_xy(&mut geometry);
     for (level, params) in levels.iter().enumerate() {
         validate_params(params)?;
         if matches!(build_overview(&geometry, params), OverviewOutcome::Built(_)) {
@@ -304,20 +302,6 @@ fn parse_complete_geometry(bytes: &[u8]) -> Result<Geometry> {
         bail!("trailing bytes after WKB geometry");
     }
     Ok(geometry)
-}
-
-/// Rendering overviews deliberately omit Z and M.
-fn strip_to_xy(geometry: &mut Geometry) {
-    fn strip_coordinate(coordinate: &mut Coordinate) {
-        coordinate.0.truncate(2);
-    }
-
-    match &mut geometry.body {
-        Body::Point(point) => strip_coordinate(point),
-        Body::LineString(points) => points.iter_mut().for_each(strip_coordinate),
-        Body::Polygon(rings) => rings.iter_mut().flatten().for_each(strip_coordinate),
-        Body::Collection(children) => children.iter_mut().for_each(strip_to_xy),
-    }
 }
 
 /// Build one overview using only the source geometry and requested tolerance.
@@ -507,7 +491,7 @@ fn line_overview(points: &[Coordinate], context: &BuildContext) -> Option<Vec<Po
     if let Some(tolerance) = context.simplify {
         let cells: Vec<_> = snapped
             .iter()
-            .map(|point| Coordinate(vec![point[0] as f64, point[1] as f64]))
+            .map(|point| Coordinate([point[0] as f64, point[1] as f64]))
             .collect();
         // A closed line keeps a third vertex so it cannot collapse to a point.
         let minimum = if snapped.first() == snapped.last() {
@@ -733,7 +717,7 @@ fn revive_short_line(points: &[Coordinate], grid: f64) -> Option<Vec<Point>> {
         max_y = max_y.max(point.0[1]);
     }
     let center = snap(
-        &Coordinate(vec![(min_x + max_x) * 0.5, (min_y + max_y) * 0.5]),
+        &Coordinate([(min_x + max_x) * 0.5, (min_y + max_y) * 0.5]),
         grid,
     )?;
     let end = if max_x - min_x >= max_y - min_y {
@@ -964,11 +948,13 @@ fn take_coordinate(
     order: u8,
     dimensions: usize,
 ) -> Result<Coordinate> {
-    let mut ordinates = Vec::with_capacity(dimensions);
-    for _ in 0..dimensions {
-        ordinates.push(take_f64(bytes, offset, order)?);
+    let x = take_f64(bytes, offset, order)?;
+    let y = take_f64(bytes, offset, order)?;
+    if dimensions > 2 {
+        // Rendering overviews deliberately omit Z and M, but still validate length.
+        take(bytes, offset, (dimensions - 2) * 8)?;
     }
-    Ok(Coordinate(ordinates))
+    Ok(Coordinate([x, y]))
 }
 
 // Reject impossible counts before allocation, then surface allocation failures as errors.

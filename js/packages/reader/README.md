@@ -4,6 +4,8 @@ Read [Cloud Optimized GeoParquet](https://github.com/Kanahiro/cloud-optimized-ge
 The reader supports planar geometry edges. It rejects Parquet `GEOGRAPHY`
 columns and non-planar GeoParquet `edges`.
 
+Implements spec `spec-v3.0.0`.
+
 ```sh
 npm install @cogp/reader
 ```

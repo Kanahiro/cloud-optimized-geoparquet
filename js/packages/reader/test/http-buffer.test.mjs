@@ -122,3 +122,12 @@ test('rejects a range from a file replaced after open', async () => {
   state.etag = '"v2"';
   await assert.rejects(file.slice(10, 20), error => error.name === 'FileChangedError');
 });
+
+test('empty slice returns an empty buffer without sending an invalid Range header', async () => {
+  const { state } = origin();
+  const file = await abortableAsyncBufferFromUrl('https://example.test/data.parquet', { fetch: state.fetch });
+  const before = state.ranges.length;
+  const empty = await file.slice(10, 10);
+  assert.equal(empty.byteLength, 0);
+  assert.equal(state.ranges.length, before);
+});

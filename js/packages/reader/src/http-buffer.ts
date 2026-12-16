@@ -88,6 +88,7 @@ export async function abortableAsyncBufferFromUrl(
     tailByteLength: tail?.byteLength ?? 0,
     async slice(start: number, end = byteLength, signal?: AbortSignal): Promise<ArrayBuffer> {
       throwIfAborted(signal);
+      if (start >= end) return new ArrayBuffer(0);
       if (wholeBuffer) return wholeBuffer.slice(start, end);
       if (tail && start >= tailStart) return tail.slice(start - tailStart, end - tailStart);
       const bytes = await get(`bytes=${start}-${end - 1}`, signal);

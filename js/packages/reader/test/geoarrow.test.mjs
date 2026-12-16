@@ -143,3 +143,16 @@ test('matches toGeoJSON for overview and primary reads of fixtures', async () =>
     }
   }
 });
+
+test('falls back to utf8 when bigints exceed 64-bit integer bounds', () => {
+  const table = tableFromIPC(toGeoArrow({
+    geometry: columnFromGeoJSON([
+      { type: 'Point', coordinates: [0, 0] },
+      { type: 'Point', coordinates: [1, 1] },
+    ]),
+    columns: {
+      huge: [2n ** 64n, -(2n ** 64n)],
+    },
+  }));
+  assert.deepEqual([...table.getChild('huge')], ['18446744073709551616', '-18446744073709551616']);
+});

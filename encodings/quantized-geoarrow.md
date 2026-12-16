@@ -116,7 +116,7 @@ Producers SHOULD derive simplification tolerance and quantization scale from
 the finest `resolution` among the levels identified by the LoD's `level_indices`.
 Simplification and quantization MUST be considered together: the resulting integer geometry MUST
 retain valid line or polygon structure, including non-degenerate parts and rings.
-If the chosen parameters collapse or invalidate a geometry, producers must adjust
+If the chosen parameters collapse or invalidate a geometry, producers MUST adjust
 the parameters or repair the geometry while preserving the required coverage.
 The primary geometry remains unchanged.
 
