@@ -1,6 +1,6 @@
 {
   "name": "@cogp/reader",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "Cloud Optimized GeoParquet Profile (COGP) reader for the web.",
   "license": "MIT",
   "repository": {
