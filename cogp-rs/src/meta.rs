@@ -7,7 +7,7 @@ pub const GEOPARQUET_VERSION: &str = "1.1.0";
 pub const OVERVIEWS_COLUMN: &str = "overviews";
 pub const GEOARROW_ENCODING: &str = "quantized_geoarrow";
 /// Version of the LoD extension this crate writes, recorded in `geo.lod.version`.
-pub const LOD_VERSION: &str = "3.0.0";
+pub const LOD_VERSION: &str = "3.1.0";
 
 /// The layout and rendering code interpret every geometry edge in XY.
 pub(crate) fn ensure_planar_geometry(
@@ -421,7 +421,7 @@ mod tests {
             overviews: None,
         };
         // Absent in files that predate the field; later minors only add fields.
-        for version in [None, Some(LOD_VERSION), Some("3.0.1"), Some("3.99.0")] {
+        for version in [None, Some(LOD_VERSION), Some("3.0.0"), Some("3.99.0")] {
             with(version).validate(1).unwrap();
         }
         for version in ["4.0.0", "2.0.0", "3.1", "3.x.0", ""] {

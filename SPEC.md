@@ -95,7 +95,7 @@ The extension adds an OPTIONAL `lod` (level of detail) object to the GeoParquet 
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `version` | string | **REQUIRED.** Version of this extension the file follows, as `MAJOR.MINOR.PATCH`. This document defines `3.0.0`. |
+| `version` | string | **REQUIRED.** Version of this extension the file follows, as `MAJOR.MINOR.PATCH`. This document defines `3.1.0`. |
 | `levels` | array of objects | **REQUIRED.** Non-empty list of levels, ordered from coarse to fine. |
 | `levels[].row_group_end` | integer | **REQUIRED.** Zero-based, inclusive end of the selected row group prefix. |
 | `levels[].resolution` | number | **REQUIRED.** Positive, finite nominal rendering resolution in the primary geometry column's CRS units. |
@@ -112,7 +112,7 @@ contract does not depend on them:
 
 ```json
 {
-  "version": "3.0.0",
+  "version": "3.1.0",
   "levels": [
     { "row_group_end": 0, "resolution": 1000 },
     { "row_group_end": 2, "resolution": 100 },
@@ -185,6 +185,8 @@ Readers MUST ignore unrecognized fields within `lod`.
 Readers MUST NOT use `lod` to exclude row groups or to select overviews when `version` has a MAJOR number they do not implement, or is not of the form `MAJOR.MINOR.PATCH`. They MAY read such a file as ordinary GeoParquet. Readers MUST accept a higher MINOR or PATCH number than the one they implement.
 
 `3.0.0` is the first version to carry this field; the layout is otherwise that of `2.0.0`. Files written before it have no `version`. Readers SHOULD accept a missing `version`, and validators SHOULD report it.
+
+`3.1.0` allows an overview to be empty where its row is not drawn at that LoD; `3.0.0` allowed this only for null or empty primary geometries. Files that follow `3.0.0` also follow `3.1.0`.
 
 ## Reader behavior
 

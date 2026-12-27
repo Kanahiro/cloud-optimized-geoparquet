@@ -156,6 +156,61 @@ pub fn quantized_overview_with_fallback(
     geometry.encode(grid, offset).map(Some)
 }
 
+/// Area of a Polygon or MultiPolygon, without its holes; zero for other types.
+pub fn polygon_area(bytes: &[u8]) -> Result<f64> {
+    let geometry = parse_complete_geometry(bytes)?;
+    Ok(polygon_members(&geometry)
+        .map(|rings| {
+            let holes: f64 = rings.iter().skip(1).map(|ring| ring_area(ring)).sum();
+            (rings.first().map_or(0.0, |ring| ring_area(ring)) - holes).max(0.0)
+        })
+        .sum())
+}
+
+/// A square of the given side at the center of a polygon that is too small to
+/// draw as itself. `offset` must be aligned to the overview grid.
+pub fn representative_square(
+    bytes: &[u8],
+    side: f64,
+    params: &OverviewParams,
+    offset: [f64; 2],
+) -> Result<QuantizedOverview> {
+    let geometry = parse_complete_geometry(bytes)?;
+    let mut min = [f64::INFINITY; 2];
+    let mut max = [f64::NEG_INFINITY; 2];
+    for point in polygon_members(&geometry).flatten().flatten() {
+        for axis in 0..2 {
+            min[axis] = min[axis].min(point.0[axis]);
+            max[axis] = max[axis].max(point.0[axis]);
+        }
+    }
+    let grid = overview_scale(params.tolerance)?;
+    let cells = (side / grid).round().max(1.0);
+    let corner = [0, 1].map(|axis| (min[axis] + max[axis]) / 2.0 - cells * grid / 2.0);
+    let Some([x, y]) = snap(&Coordinate(corner.to_vec()), grid) else {
+        bail!("polygon cannot be placed on the overview grid");
+    };
+    let cells = cells as i64;
+    let square = vec![
+        [x, y],
+        [x + cells, y],
+        [x + cells, y + cells],
+        [x, y + cells],
+    ];
+    GridGeometry::Polygons(vec![vec![square]]).encode(grid, offset)
+}
+
+fn polygon_members(geometry: &Geometry) -> impl Iterator<Item = &Vec<Vec<Coordinate>>> {
+    let members = match &geometry.body {
+        Body::Collection(children) => children.as_slice(),
+        _ => std::slice::from_ref(geometry),
+    };
+    members.iter().filter_map(|member| match &member.body {
+        Body::Polygon(rings) => Some(rings),
+        _ => None,
+    })
+}
+
 /// Empty geometries carry no display scale; they are covered by an empty value.
 fn has_coordinates(geometry: &Geometry) -> bool {
     match &geometry.body {

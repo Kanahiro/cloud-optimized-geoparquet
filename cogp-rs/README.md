@@ -5,9 +5,9 @@ Rust reference CLI and reader library for the [Cloud Optimized GeoParquet Profil
 `convert` reorders the features of a GeoParquet file across row groups using
 point-grid density thinning, extent-based line/polygon visibility, and
 Sort-Tile-Recursive (STR) bbox packing inside each level. `validate` checks the
-structural rules and any declared rendering overviews in [SPEC.md](https://github.com/Kanahiro/cloud-optimized-geoparquet/blob/spec-v3.0.0/SPEC.md).
+structural rules and any declared rendering overviews in [SPEC.md](https://github.com/Kanahiro/cloud-optimized-geoparquet/blob/spec-v3.1.0/SPEC.md).
 
-Implements spec `spec-v3.0.0`, written to `geo.lod.version`. Files without a version predate it and are still read.
+Implements spec `spec-v3.1.0`, written to `geo.lod.version`. Files without a version predate it and are still read.
 
 ## Install
 
@@ -39,7 +39,7 @@ The converter, validator, and reader require planar edges. They reject Parquet
 
 ## Rendering overviews
 
-The writer produces the optional [quantized rendering geometries](https://github.com/Kanahiro/cloud-optimized-geoparquet/blob/spec-v3.0.0/SPEC.md#geometry-representation).
+The writer produces the optional [quantized rendering geometries](https://github.com/Kanahiro/cloud-optimized-geoparquet/blob/spec-v3.1.0/SPEC.md#geometry-representation).
 The base layout remains `geo.lod`, without an independent version. Eligible
 line/polygon tables receive nested `quantized_geoarrow` int32 XY overviews; the primary geometry
 and source attributes remain unchanged. Null or empty geometries, and features
@@ -61,8 +61,10 @@ at the cost of larger overviews. Polygons are valid by construction: they are
 snapped to the grid and made valid first, then simplified only where removing a
 vertex keeps the geometry valid.
 Line and polygon features are deferred until both their visibility
-threshold and overview viability are met. Later levels can refine geometry
-without adding rows. ZSTD 9, delta encoding of overview integers, and omission
+threshold and overview viability are met. Polygons below the visibility
+threshold are the exception: some enter earlier, drawn as squares that together
+cover about the area of all of them, so that dense areas of small polygons do
+not look empty from afar. Later levels can refine geometry without adding rows. ZSTD 9, delta encoding of overview integers, and omission
 of primary WKB statistics are internal writer choices.
 
 ## convert
@@ -184,10 +186,17 @@ gives each level roughly the detail of the next finer one.
   coarse-zoom read never fetches sub-resolution lines.
 - `--polygon-visibility-factor` (default `4`) — coarsest level at which a
   Polygon is considered independently meaningful: its bbox diagonal must
-  reach `factor · Resolution` of that level. A hard cutoff, like
-  `--line-visibility-factor`: a polygon below the threshold is excluded from
-  that level and deferred to a finer one. The default keeps coarse levels from
-  being crowded by tiny polygons.
+  reach `factor · Resolution` of that level. A polygon below the threshold is
+  deferred to a finer level. With rendering overviews, a few of them still enter
+  to represent the rest: the areas of the hidden polygons are summed in spatial
+  order, and each time the sum reaches the area of the smallest square that
+  meets the threshold, the highest-priority polygon among them (see
+  `--priority-column`) enters and is drawn as that square. At finer levels its
+  square shrinks until its own shape is large enough. Primary geometries are
+  unaffected. The default keeps coarse levels from being crowded by tiny polygons.
+- `--no-representative-squares` — defer every polygon below the visibility
+  threshold instead. Tiles at middle zooms get smaller where small polygons are
+  dense, but such areas look empty at coarser levels.
 - `--line-thinning-factor` / `--polygon-thinning-factor` (default `4`) — density
   limit for lines and polygons that already meet their visibility threshold.
   The limit averages one feature per `factor²` resolution units, the density

@@ -187,7 +187,8 @@ Index: Parquet has no page-level geospatial statistics.
 
 1. **Assign each feature to the coarsest level where it is visible.** Each level
    has a rendering resolution. Lines and polygons enter once their bbox is large
-   enough to see at that resolution; where they are denser than a pooled limit,
+   enough to see at that resolution, except for a few small polygons that enter
+   earlier to stand for the others (see below); where they are denser than a pooled limit,
    the lowest-priority ones wait for a finer level. Points are thinned on a grid
    so each cell keeps one point per level. Everything else, including null and empty
    geometries, goes to the finest level; no rows are dropped.
@@ -201,7 +202,10 @@ When the input is all lines or all polygons, the writer also adds
 simplified, quantized overviews for each level. A feature is deferred until
 its simplified geometry survives; where it shares a Row Group with coarser
 features, its overview is empty until then. Resolutions at which no feature can
-be drawn are omitted. Null and empty geometries get empty overview values, so
+be drawn are omitted. Polygons too small to see are not simply hidden: like
+Tippecanoe, the writer lets some of them in early and draws each as a small
+square, so that the squares cover about the same area as all the hidden
+polygons. The square is the overview of that one row. Null and empty geometries get empty overview values, so
 they do not prevent overviews. Primary geometries and attributes are
 never changed.
 
