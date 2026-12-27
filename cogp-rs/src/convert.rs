@@ -40,8 +40,8 @@ use crate::parallel_writer::ParallelWriter;
 use crate::wkb_bbox::{bounds_from_wkb, kind_from_wkb, Bbox, Bounds, GeomKind};
 
 use crate::wkb_simplify::{
-    first_viable_level, overview_scale, quantized_overview_with_fallback, OverviewParams,
-    QuantizedOverview,
+    first_viable_level, overview_scale, polygon_area, quantized_overview_with_fallback,
+    representative_square, OverviewParams, QuantizedOverview,
 };
 
 #[derive(Args)]
@@ -569,6 +569,9 @@ pub fn run(args: ConvertArgs) -> Result<()> {
     while input_schema.index_of(&overview_column).is_ok() {
         overview_column.push('_');
     }
+    // The level from which each feature is drawn as its own shape. Before it, a
+    // polygon may still be drawn as a square standing for its neighborhood.
+    let mut overview_shape_levels = Vec::new();
     if with_overviews {
         // A feature enters only once its derived representation survives. This
         // changes ordering only: the primary geometry and every attribute stay intact.
@@ -586,18 +589,20 @@ pub fn run(args: ConvertArgs) -> Result<()> {
         ))
         .build()?;
         let mut row = 0;
+        // Areas of the polygons hidden only by the visibility threshold.
+        let mut hidden_areas = vec![0f32; assignment.len()];
         for batch in reader {
             let batch = wkb_columns.apply(batch?)?;
             let geometry = batch.column(0);
             let visible = &assignment[row..row + batch.num_rows()];
-            let minimum: Vec<usize> = (0..batch.num_rows())
+            let minimum: Vec<(usize, f32)> = (0..batch.num_rows())
                 .into_par_iter()
                 .map(|i| {
                     // Levels coarser than the visibility threshold cannot
                     // admit the feature, so their overviews are not built.
                     let start = visible[i] as usize;
                     if geometry.is_null(i) {
-                        return Ok(start);
+                        return Ok((start, 0.0));
                     }
                     let bytes = if let Some(a) = geometry.as_any().downcast_ref::<BinaryArray>() {
                         a.value(i)
@@ -608,25 +613,43 @@ pub fn run(args: ConvertArgs) -> Result<()> {
                             .unwrap()
                             .value(i)
                     };
-                    first_viable_level(bytes, &level_params[start..])
-                        .map(|level| start + level)
-                        .with_context(|| {
+                    let level =
+                        first_viable_level(bytes, &level_params[start..]).with_context(|| {
                             format!("checking overview viability for input row {}", row + i)
-                        })
+                        })?;
+                    // A shape that still collapses once it is large enough to
+                    // see can be widely scattered, so no square represents it.
+                    let area = if start > 0 && level == 0 {
+                        polygon_area(bytes)? as f32
+                    } else {
+                        0.0
+                    };
+                    Ok((start + level, area))
                 })
                 .collect::<Result<_>>()?;
-            for viable in minimum {
+            for (viable, area) in minimum {
                 assignment[row] = viable as u16;
+                hidden_areas[row] = area;
                 row += 1;
             }
         }
+        overview_shape_levels = assignment.clone();
+        represent_hidden_polygons(
+            &mut assignment,
+            &hidden_areas,
+            &bboxes,
+            bounds.xy,
+            &resolutions,
+            args.polygon_visibility_factor,
+            &sort_ranks,
+        );
         // Coarser than the first drawable feature, every overview would be
         // empty. Such levels show nothing, so they are not levels of this file.
         let first = assignment.iter().copied().min().unwrap_or(0);
         if first > 0 {
             eprintln!("      omitting {first} coarse level(s) at which no feature can be drawn");
             resolutions.drain(..first as usize);
-            for level in &mut assignment {
+            for level in assignment.iter_mut().chain(&mut overview_shape_levels) {
                 *level -= first;
             }
         }
@@ -713,6 +736,7 @@ pub fn run(args: ConvertArgs) -> Result<()> {
                 Ok(OverviewPlan {
                     id: format!("l{level}"),
                     polygon: matches!(family, Some(GeometryFamily::Polygon)),
+                    square_side: representative_side(*resolution, args.polygon_visibility_factor),
                     level,
                     params,
                     scale: [scale, scale],
@@ -835,6 +859,7 @@ pub fn run(args: ConvertArgs) -> Result<()> {
     let producer_geom_col = geom_col_idx;
     let producer_overview_plan = overview_plan.clone();
     let producer_overview_entry_levels = overview_entry_levels;
+    let producer_overview_shape_levels = overview_shape_levels;
     let producer_per_level = per_level;
     let producer_gather_rows = write_plan.gather_rows;
     let producer_workers = write_plan.workers;
@@ -878,6 +903,7 @@ pub fn run(args: ConvertArgs) -> Result<()> {
                 let chunk_records = &records[chunk_i];
                 let overview_plan = &producer_overview_plan;
                 let entry_levels = &producer_overview_entry_levels;
+                let shape_levels = &producer_overview_shape_levels;
                 scope.spawn(move |_| {
                     let result = gather_chunk(
                         spool_path,
@@ -896,6 +922,7 @@ pub fn run(args: ConvertArgs) -> Result<()> {
                             },
                             overview_plan,
                             overview_entry_levels: entry_levels,
+                            overview_shape_levels: shape_levels,
                         },
                     );
                     let _ = task_tx.send(result);
@@ -1172,6 +1199,7 @@ struct OverviewPlan {
     polygon: bool,
     level: usize,
     params: OverviewParams,
+    square_side: f64,
     scale: [f64; 2],
     offset: [f64; 2],
 }
@@ -1706,6 +1734,7 @@ struct GatherLayout<'a> {
     first_covered_level: usize,
     overview_plan: &'a [OverviewPlan],
     overview_entry_levels: &'a [u16],
+    overview_shape_levels: &'a [u16],
 }
 
 fn gather_chunk(
@@ -1803,6 +1832,7 @@ fn gather_chunk(
                 layout.overview_plan,
                 &chunk[seg_start..seg_end],
                 layout.overview_entry_levels,
+                layout.overview_shape_levels,
             )?));
         }
         out.push(RecordBatch::try_new(layout.output_schema.clone(), cols)?);
@@ -1861,6 +1891,7 @@ fn build_overviews_array(
     plan: &[OverviewPlan],
     source_rows: &[u32],
     entry_levels: &[u16],
+    shape_levels: &[u16],
 ) -> Result<StructArray> {
     if source_rows.len() != array.len() {
         bail!("internal: overview source-row mapping length mismatch");
@@ -1895,9 +1926,19 @@ fn build_overviews_array(
                 let Some(bytes) = bytes_at(index) else {
                     return Ok(Some(QuantizedOverview::empty(overview.polygon)));
                 };
+                let shape_level = shape_levels[source_rows[index] as usize] as usize;
+                if shape_level > overview.level {
+                    return representative_square(
+                        bytes,
+                        overview.square_side,
+                        &overview.params,
+                        overview.offset,
+                    )
+                    .map(Some);
+                }
                 let fallback = &plan
-                    .get(entry_level)
-                    .ok_or_else(|| anyhow!("internal: overview entry level out of range"))?
+                    .get(shape_level)
+                    .ok_or_else(|| anyhow!("internal: overview shape level out of range"))?
                     .params;
                 let value = quantized_overview_with_fallback(
                     bytes,
@@ -1907,8 +1948,8 @@ fn build_overviews_array(
                 )
                 .with_context(|| {
                     format!(
-                        "building {} overview for input row {} (entry level {})",
-                        overview.id, source_rows[index], entry_level
+                        "building {} overview for input row {} (shape level {})",
+                        overview.id, source_rows[index], shape_level
                     )
                 })?;
                 // Null and empty sources stay covered without a primary fallback.
@@ -2003,6 +2044,89 @@ fn build_lod_array(values: &[Option<QuantizedOverview>], polygon: bool) -> Resul
         parts
     };
     wrap(rows, child, Some(NullBuffer::from(valid)))
+}
+
+/// Side of the square drawn for polygons too small to see: the smallest square
+/// that reaches the visibility threshold, a bbox diagonal of `factor · resolution`.
+fn representative_side(resolution: f64, visibility_factor: f64) -> f64 {
+    resolution * visibility_factor / std::f64::consts::SQRT_2
+}
+
+/// Let some polygons enter before they are large enough to see, so that dense
+/// areas of small polygons do not look empty at coarse levels.
+///
+/// At each level, the areas of the hidden polygons are summed along a Z-order
+/// curve. Whenever the sum reaches the area of one representative square, the
+/// highest-priority polygon since the previous one enters there and is drawn
+/// as that square. Squares thus cover about the area of the polygons they stand
+/// for. A polygon that entered stays drawn at finer levels, where its smaller
+/// square is charged against the sum again until its own shape takes over.
+///
+/// `entry` holds the level at which each row is drawn as itself. Rows with zero
+/// `areas` neither enter early nor count.
+fn represent_hidden_polygons(
+    entry: &mut [u16],
+    areas: &[f32],
+    bboxes: &[Bbox],
+    bounds: Bbox,
+    resolutions: &[f64],
+    visibility_factor: f64,
+    sort_ranks: &[u64],
+) {
+    let extent = bounds.width().max(bounds.height());
+    let cell = |value: f64, min: f64| ((value - min) / extent * f64::from(u32::MAX)) as u32;
+    // Rows in curve order, with the level at which they are drawn as themselves.
+    let mut hidden: Vec<(u64, u32, u16)> = (0..entry.len())
+        .into_par_iter()
+        .filter(|&row| areas[row] > 0.0)
+        .map(|row| {
+            let b = &bboxes[row];
+            let key = z_order(cell(b.cx(), bounds.xmin), cell(b.cy(), bounds.ymin));
+            (key, row as u32, entry[row])
+        })
+        .collect();
+    hidden.par_sort_unstable();
+    for (level, resolution) in resolutions.iter().enumerate() {
+        let level = level as u16;
+        hidden.retain(|(_, _, shape_level)| *shape_level > level);
+        let square = representative_side(*resolution, visibility_factor).powi(2);
+        let mut sum = 0.0;
+        let mut best = None;
+        for &(_, row, _) in &hidden {
+            let i = row as usize;
+            sum += f64::from(areas[i]);
+            if entry[i] < level {
+                sum -= square;
+            } else {
+                let rank = sort_ranks.get(i).copied().unwrap_or(0);
+                best = best.max(Some((priority(&bboxes[i], rank, row), i)));
+            }
+            if sum >= square {
+                if let Some((_, winner)) = best.take() {
+                    entry[winner] = level;
+                    sum -= square;
+                }
+            }
+        }
+    }
+}
+
+/// Interleave the bits of two coordinates.
+fn z_order(x: u32, y: u32) -> u64 {
+    let spread = |value: u32| {
+        let mut bits = u64::from(value);
+        for (shift, mask) in [
+            (16, 0x0000_FFFF_0000_FFFF),
+            (8, 0x00FF_00FF_00FF_00FF),
+            (4, 0x0F0F_0F0F_0F0F_0F0F),
+            (2, 0x3333_3333_3333_3333),
+            (1, 0x5555_5555_5555_5555),
+        ] {
+            bits = (bits | (bits << shift)) & mask;
+        }
+        bits
+    };
+    spread(x) | (spread(y) << 1)
 }
 
 /// Fold sparse leading levels into the first cumulative prefix meeting the
@@ -2532,6 +2656,7 @@ mod tests {
             first_covered_level: 0,
             overview_plan: &[],
             overview_entry_levels: &[],
+            overview_shape_levels: &[],
         };
         for (chunk, records, expected) in [
             (&first, &records[0], &[5, 0, 3][..]),
@@ -3130,6 +3255,49 @@ mod tests {
                 .map(|p| p.first_row_index)
                 .collect();
             assert_eq!(starts, vec![0, 4, 8], "row group {rg}");
+        }
+    }
+
+    #[test]
+    fn hidden_polygons_are_represented_by_squares_of_the_same_area() {
+        // 128 × 128 polygons cover 30% of their unit cells each.
+        let bboxes: Vec<_> = (0..128 * 128)
+            .map(|i| {
+                let (x, y) = (f64::from(i % 128), f64::from(i / 128));
+                Bbox {
+                    xmin: x,
+                    ymin: y,
+                    xmax: x + 0.5,
+                    ymax: y + 0.6,
+                }
+            })
+            .collect();
+        let bounds = Bbox {
+            xmin: 0.0,
+            ymin: 0.0,
+            xmax: 128.0,
+            ymax: 128.0,
+        };
+        let areas = vec![0.3f32; bboxes.len()];
+        let resolutions = [1000.0, 8.0, 4.0, 2.0, 1.0, 0.1];
+        let shape_level = 5;
+        let mut entry = vec![shape_level; bboxes.len()];
+        represent_hidden_polygons(&mut entry, &areas, &bboxes, bounds, &resolutions, 2.0, &[]);
+        assert!(entry.iter().all(|level| *level > 0), "no square fits");
+        let total = 0.3 * bboxes.len() as f64;
+        for level in 1..shape_level {
+            let square = representative_side(resolutions[level as usize], 2.0).powi(2);
+            let drawn = |from: usize, to: usize| {
+                let rows = entry
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, entry)| (from..to).contains(&(i / 128)) && **entry <= level);
+                rows.count() as f64 * square
+            };
+            assert!((drawn(0, 128) - total).abs() <= square, "level {level}");
+            // The area stays where it was, not only in the total.
+            let half = (drawn(0, 64) - total / 2.0).abs();
+            assert!(half <= 2.0 * square, "level {level}: {half}");
         }
     }
 

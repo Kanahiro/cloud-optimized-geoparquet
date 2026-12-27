@@ -1360,14 +1360,13 @@ fn cli_defaults_write_page_indexes() {
     );
     let reader = Reader::open(&output).unwrap();
     assert_eq!(reader.parquet_metadata().file_metadata().num_rows(), 40);
-    // No polygon can be drawn at z0 or z1, so the file starts at z2.
-    assert_eq!(reader.levels().len(), 16);
-    assert_eq!(reader.lod_meta().overviews.as_ref().unwrap().lods.len(), 16);
+    assert_eq!(reader.levels().len(), 18);
+    assert_eq!(reader.lod_meta().overviews.as_ref().unwrap().lods.len(), 18);
     assert_eq!(reader.num_row_groups(), 1);
     assert!(reader.levels().iter().all(|level| level.row_group_end == 0));
     // z17 is one pixel of a 512-pixel tile, converted to CRS84 degrees.
     assert!(
-        (reader.levels()[15].resolution - 40_075_016.685_578_49 / (512.0 * 131_072.0 * 111_320.0))
+        (reader.levels()[17].resolution - 40_075_016.685_578_49 / (512.0 * 131_072.0 * 111_320.0))
             .abs()
             < 1e-12
     );
@@ -1730,6 +1729,49 @@ fn a_row_drawn_at_a_level_cannot_be_empty_at_a_finer_one() {
     assert!(report.warnings.iter().any(|w| w.contains("draw nothing")));
     let report = check_with_blank("l1");
     assert!(report.errors.iter().any(|e| e.contains("empty at level 1")));
+}
+
+#[test]
+fn polygons_too_small_to_see_are_represented_by_squares() {
+    let tmp = TempDir::new("squares");
+    let input = tmp.path().join("input.parquet");
+    let output = tmp.path().join("output.parquet");
+    write_input(&input);
+    let mut args = convert_args(&input, &output);
+    args.resolution = vec![0.5, 0.01];
+    args.simplification_tolerance_factor = 0.1;
+    cogp::convert::run(args).unwrap();
+    let report = cogp::validate::check(&output).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+    let reader = Reader::open(&output).unwrap();
+    // The visibility threshold is a diagonal of 4 × 0.5, so squares have an
+    // area of 2. The 40 polygons cover 6.535 in total, enough for three.
+    let batch = reader
+        .sync_batch_reader(File::open(&output).unwrap(), &[0])
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(reader.levels()[0].row_group_end, 0);
+    assert_eq!(batch.num_rows(), 3);
+    let lods = &reader.lod_meta().overviews.as_ref().unwrap().lods;
+    // At the coarse level all three are squares; at the fine one, themselves.
+    for (lod, side) in [("l0", 2f64.sqrt()), ("l1", 0.5)] {
+        let scale = lods[lod].quantization().unwrap().scale[0];
+        let polygons = batch["overviews"].as_struct()[lod].as_list::<i32>().clone();
+        for row in 0..3 {
+            let polygon = polygons.value(row);
+            let rings = polygon.as_list::<i32>().value(0);
+            let ring = rings.as_list::<i32>().value(0);
+            for axis in ["x", "y"] {
+                let values = ring.as_struct()[axis]
+                    .as_primitive::<arrow::datatypes::Int32Type>()
+                    .values();
+                let extent = values.iter().max().unwrap() - values.iter().min().unwrap();
+                assert!((f64::from(extent) * scale - side).abs() <= scale, "{lod}");
+            }
+        }
+    }
 }
 
 #[test]

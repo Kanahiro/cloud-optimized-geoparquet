@@ -61,8 +61,10 @@ at the cost of larger overviews. Polygons are valid by construction: they are
 snapped to the grid and made valid first, then simplified only where removing a
 vertex keeps the geometry valid.
 Line and polygon features are deferred until both their visibility
-threshold and overview viability are met. Later levels can refine geometry
-without adding rows. ZSTD 9, delta encoding of overview integers, and omission
+threshold and overview viability are met. Polygons below the visibility
+threshold are the exception: some enter earlier, drawn as squares that together
+cover about the area of all of them, so that dense areas of small polygons do
+not look empty from afar. Later levels can refine geometry without adding rows. ZSTD 9, delta encoding of overview integers, and omission
 of primary WKB statistics are internal writer choices.
 
 ## convert
@@ -184,10 +186,14 @@ gives each level roughly the detail of the next finer one.
   coarse-zoom read never fetches sub-resolution lines.
 - `--polygon-visibility-factor` (default `4`) — coarsest level at which a
   Polygon is considered independently meaningful: its bbox diagonal must
-  reach `factor · Resolution` of that level. A hard cutoff, like
-  `--line-visibility-factor`: a polygon below the threshold is excluded from
-  that level and deferred to a finer one. The default keeps coarse levels from
-  being crowded by tiny polygons.
+  reach `factor · Resolution` of that level. A polygon below the threshold is
+  deferred to a finer level. With rendering overviews, a few of them still enter
+  to represent the rest: the areas of the hidden polygons are summed in spatial
+  order, and each time the sum reaches the area of the smallest square that
+  meets the threshold, the highest-priority polygon among them (see
+  `--priority-column`) enters and is drawn as that square. At finer levels its
+  square shrinks until its own shape is large enough. Primary geometries are
+  unaffected. The default keeps coarse levels from being crowded by tiny polygons.
 - `--line-thinning-factor` / `--polygon-thinning-factor` (default `4`) — density
   limit for lines and polygons that already meet their visibility threshold.
   The limit averages one feature per `factor²` resolution units, the density
