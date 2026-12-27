@@ -1568,6 +1568,48 @@ fn root_minimum_is_applied_after_overview_viability() {
 }
 
 #[test]
+fn thinned_rows_folded_into_the_root_keep_their_overviews() {
+    let tmp = TempDir::new("thinned-root");
+    let input = tmp.path().join("input.parquet");
+    let output = tmp.path().join("output.parquet");
+    // One density cell holds 256 lines; all rows still share one row group.
+    let lines: Vec<_> = (0..300)
+        .map(|i| {
+            let y = 0.4 + f64::from(i) * 0.1;
+            vec![(0.4, y), (100.4, y)]
+        })
+        .collect();
+    write_line_input(&input, &lines);
+    let mut args = convert_args(&input, &output);
+    args.resolution = vec![16.0, 1.0];
+    args.min_root_features = 2048;
+    args.row_group_size = 1000;
+    cogp::convert::run(args).unwrap();
+    cogp::validate::run(&output).unwrap();
+    let reader = Reader::open(&output).unwrap();
+    assert_eq!(reader.row_groups_up_to_level(0), 0..1);
+    let batch = reader
+        .sync_batch_reader(File::open(&output).unwrap(), &[0])
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(batch.num_rows(), 300);
+    let coarse = batch
+        .column_by_name("overviews")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap()
+        .column_by_name("l0")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .unwrap();
+    assert!((0..300).all(|row| coarse.value_length(row) > 0));
+}
+
+#[test]
 fn convert_preserves_refinement_without_new_features() {
     let tmp = TempDir::new("refinement");
     let input = tmp.path().join("input.parquet");

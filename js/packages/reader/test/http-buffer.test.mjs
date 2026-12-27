@@ -122,3 +122,69 @@ test('rejects a range from a file replaced after open', async () => {
   state.etag = '"v2"';
   await assert.rejects(file.slice(10, 20), error => error.name === 'FileChangedError');
 });
+
+test('does not download a file whose origin answers the suffix range with 200', async () => {
+  const bytes = new Uint8Array(100 * 1024).fill(7);
+  let cancelled = false;
+  const fetch = async (_input, init) => {
+    const headers = { 'Content-Length': String(bytes.length) };
+    if (init.method === 'HEAD') return new Response(null, { headers });
+    const range = /^bytes=(\d+)-(\d+)$/.exec(new Headers(init.headers).get('Range'));
+    if (range) return new Response(bytes.slice(Number(range[1]), Number(range[2]) + 1), { status: 206 });
+    return new Response(new ReadableStream({ cancel() { cancelled = true; } }), { headers });
+  };
+  const file = await abortableAsyncBufferFromUrl('https://example.test/data.parquet', { fetch });
+  assert.ok(cancelled);
+  assert.equal(file.tailByteLength, 0);
+  assert.equal((await file.slice(bytes.length - 8, bytes.length)).byteLength, 8);
+});
+
+test('a concurrent full response does not cut a partial one again', async () => {
+  const bytes = Uint8Array.from({ length: 1000 }, (_, i) => i % 251);
+  let finishPartial;
+  const fetch = async (_input, init) => {
+    if (new Headers(init.headers).get('Range') === 'bytes=0-9') return new Response(bytes);
+    const body = new ReadableStream({
+      start(controller) {
+        finishPartial = () => { controller.enqueue(bytes.slice(500, 510)); controller.close(); };
+      },
+    });
+    return new Response(body, { status: 206 });
+  };
+  const file = await abortableAsyncBufferFromUrl('https://example.test/data.parquet', { byteLength: 1000, fetch });
+  const partial = file.slice(500, 510);
+  await file.slice(0, 10);
+  finishPartial();
+  assert.deepEqual(new Uint8Array(await partial), bytes.slice(500, 510));
+});
+
+/** Open a 100 KiB file whose HEAD and tail responses carry the given headers. */
+function openWith(headHeaders, tailHeaders, tailBytes = 64 * 1024) {
+  return abortableAsyncBufferFromUrl('https://example.test/data.parquet', {
+    fetch: async (_input, init) => init.method === 'HEAD'
+      ? new Response(null, { headers: { 'Content-Length': '102400', ...headHeaders } })
+      : new Response(new Uint8Array(tailBytes), { status: 206, headers: tailHeaders }),
+  });
+}
+
+test('open rejects a length and a tail from different files', async () => {
+  const changed = error => error.name === 'FileChangedError';
+  await assert.rejects(openWith({ ETag: '"v1"' }, { ETag: '"v2"' }), changed);
+  await assert.rejects(openWith({}, { 'Content-Range': 'bytes 40000-105535/105536' }), changed);
+});
+
+test('open drops a partial response that is not the tail', async () => {
+  assert.equal((await openWith({}, {}, 64 * 1024 + 1)).tailByteLength, 0);
+  assert.equal((await openWith({}, { 'Content-Range': 'bytes 0-65535/102400' })).tailByteLength, 0);
+  assert.equal((await openWith({}, { 'Content-Range': 'bytes 36864-102399/102400' })).tailByteLength, 64 * 1024);
+});
+
+test('Last-Modified is compared only without an ETag', async () => {
+  const monday = 'Mon, 01 Jan 2024 00:00:00 GMT';
+  const tuesday = 'Tue, 02 Jan 2024 00:00:00 GMT';
+  await openWith({ ETag: '"v1"', 'Last-Modified': monday }, { ETag: '"v1"', 'Last-Modified': tuesday });
+  await assert.rejects(
+    openWith({ 'Last-Modified': monday }, { 'Last-Modified': tuesday }),
+    error => error.name === 'FileChangedError',
+  );
+});

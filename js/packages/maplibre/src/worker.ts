@@ -1,7 +1,8 @@
 /// <reference lib="webworker" />
-import { CogpReader } from '@cogp/reader';
+import { CogpReader, FileChangedError } from '@cogp/reader';
 import { Zstd } from '@hpcc-js/wasm-zstd';
 import { renderTile } from './tile.js';
+import type { CogpConfig } from './url.js';
 import type { CogpDatasetInfo, CogpStats, WorkerRequest, WorkerResponse } from './messages.js';
 
 const scope = self as DedicatedWorkerGlobalScope;
@@ -47,6 +48,33 @@ function getReader(url: string): Promise<CogpReader> {
   return pending;
 }
 
+/** Render a tile, reopening each file found replaced once: MapLibre does not
+ * request a failed tile again. */
+async function renderCurrentTile(
+  config: CogpConfig, z: number, x: number, y: number, signal: AbortSignal,
+): Promise<ArrayBuffer> {
+  const reopened = new Set<string>();
+  for (;;) {
+    const used = new Map<string, Promise<CogpReader>>();
+    try {
+      return await renderTile(config, z, x, y, url => {
+        const reader = getReader(url);
+        used.set(url, reader);
+        return reader;
+      }, signal);
+    } catch (error) {
+      if (!(error instanceof FileChangedError)) throw error;
+      // Another tile may have replaced the stale reader already.
+      if (readers.get(error.url) === used.get(error.url)) {
+        readers.delete(error.url);
+        stats.delete(error.url);
+      }
+      if (reopened.has(error.url)) throw error;
+      reopened.add(error.url);
+    }
+  }
+}
+
 scope.addEventListener('message', (event: MessageEvent<WorkerRequest>) => {
   const request = event.data;
   if (request.type === 'cancel') {
@@ -72,7 +100,7 @@ scope.addEventListener('message', (event: MessageEvent<WorkerRequest>) => {
         scope.postMessage(response);
       } else {
         const startedAt = performance.now();
-        const data = await renderTile(request.config, request.z, request.x, request.y, getReader, controller.signal);
+        const data = await renderCurrentTile(request.config, request.z, request.x, request.y, controller.signal);
         for (const url of new Set(request.config.layers.map(layer => layer.url))) {
           const times = stats.get(url)?.tileMs;
           if (times) {
@@ -85,11 +113,6 @@ scope.addEventListener('message', (event: MessageEvent<WorkerRequest>) => {
       }
     } catch (error) {
       const cause = error as Error;
-      // The cached footers no longer describe their files; reopen on the next tile.
-      if (cause.name === 'FileChangedError') {
-        readers.clear();
-        stats.clear();
-      }
       const response: WorkerResponse = {
         id: request.id, ok: false, name: cause.name ?? 'Error', error: cause.message ?? String(error),
       };

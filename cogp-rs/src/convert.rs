@@ -621,6 +621,15 @@ pub fn run(args: ConvertArgs) -> Result<()> {
             }
         }
     }
+    // Keep each feature's rendering entry level: density thinning and root
+    // consolidation change physical placement, but not when its geometry
+    // becomes displayable. A thinned row folded into the root is read at every
+    // level, so an empty overview would hide it without saving any I/O.
+    let overview_entry_levels = if with_overviews {
+        assignment.clone()
+    } else {
+        Vec::new()
+    };
     // Density competes only among features that can already be drawn, so it
     // follows the overview viability pass.
     for (kind, factor) in [
@@ -643,13 +652,6 @@ pub fn run(args: ConvertArgs) -> Result<()> {
     }
     drop(kinds);
     drop(sort_ranks);
-    // Keep each feature's rendering entry level: root consolidation changes
-    // physical placement, but not when its geometry becomes displayable.
-    let overview_entry_levels = if with_overviews {
-        assignment.clone()
-    } else {
-        Vec::new()
-    };
     // Count only after overview viability has deferred collapsed geometries;
     // otherwise the selected root can fall below the requested minimum.
     consolidate_sparse_root(&mut assignment, resolutions.len(), args.min_root_features);
@@ -2122,9 +2124,12 @@ fn thin_cells(
                 .map(|rows| {
                     // Within a cell: rows placed at coarser levels first, then
                     // this level's candidates from highest priority down.
-                    let mut keyed: Vec<_> = rows
-                        .iter()
-                        .map(|&row| {
+                    // A few cells can hold every row, so sort in chunks and
+                    // carry over only the rows still holding a slot.
+                    let mut keyed = Vec::new();
+                    let mut losers = Vec::new();
+                    for chunk in rows.chunks(target_rows_per_partition) {
+                        keyed.extend(chunk.iter().map(|&row| {
                             let i = row as usize;
                             let candidate = assigned[i] == level;
                             let rank = candidate.then(|| {
@@ -2135,22 +2140,21 @@ fn thin_cells(
                                 ))
                             });
                             (point_cell_key(&bboxes[i], pitch), rank, row)
-                        })
-                        .collect();
-                    keyed.sort_unstable();
-                    let mut losers = Vec::new();
-                    let mut cell = None;
-                    let mut held = 0;
-                    for (key, rank, row) in keyed {
-                        if cell != Some(key) {
-                            cell = Some(key);
-                            held = 0;
-                        }
-                        if rank.is_some() && held >= capacity {
-                            losers.push(row);
-                        } else {
+                        }));
+                        keyed.sort_unstable();
+                        let mut cell = None;
+                        let mut held = 0;
+                        keyed.retain(|(key, rank, row)| {
+                            if cell != Some(*key) {
+                                cell = Some(*key);
+                                held = 0;
+                            }
                             held += 1;
-                        }
+                            if held > capacity && rank.is_some() {
+                                losers.push(*row);
+                            }
+                            held <= capacity
+                        });
                     }
                     losers
                 })
