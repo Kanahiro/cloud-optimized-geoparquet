@@ -199,8 +199,10 @@ Index: Parquet has no page-level geospatial statistics.
 
 When the input is all lines or all polygons, the writer also adds
 simplified, quantized overviews for each level. A feature is deferred until
-its simplified geometry survives. Null and empty geometries get empty overview
-values, so they do not prevent overviews. Primary geometries and attributes are
+its simplified geometry survives; where it shares a Row Group with coarser
+features, its overview is empty until then. Resolutions at which no feature can
+be drawn are omitted. Null and empty geometries get empty overview values, so
+they do not prevent overviews. Primary geometries and attributes are
 never changed.
 
 ## Development

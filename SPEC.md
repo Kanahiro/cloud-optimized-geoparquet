@@ -63,6 +63,21 @@ Representations remain aligned with the source table: each row's overview repres
 primary geometry. Files MAY omit overviews, in which case rendering readers use
 the lossless primary geometry.
 
+An overview MAY be empty where its encoding can represent an empty value. An
+empty overview means that the row is not drawn at the levels using that LoD, for
+example because the feature is too small to see there; it does not imply that the
+primary geometry is empty. The following rules apply:
+
+* A row whose primary geometry is null or empty MUST have an empty overview in every
+  LoD that covers it.
+* A row whose overview is non-empty at a level MUST have a non-empty overview at every
+  finer level.
+* A row whose primary geometry is neither null nor empty MUST have a non-empty overview
+  at the final level.
+
+Producers SHOULD NOT declare a level, other than the final one, at which every
+overview is empty. `levels` then starts at the coarsest resolution with something to draw.
+
 The following encoding identifiers have definitions:
 
 | Identifier | Definition |
@@ -183,7 +198,7 @@ A typical rendering reader:
 6. Fetches the selected geometry and required attribute data and evaluates the per-feature predicate.
 7. Fetches additional data when finer detail or a different viewport is requested, reusing cached data where possible.
 
-A rendering reader using declared overviews MUST NOT fall back to the primary WKB column when an overview value is absent. The non-null coverage requirement ensures that each selected prefix is independently renderable.
+A rendering reader using declared overviews MUST NOT fall back to the primary WKB column when an overview value is absent or empty. The non-null coverage requirement ensures that each selected prefix is independently renderable.
 
 Decoded overview coordinates use the primary geometry's CRS, XY axis order,
 and coordinate units. Spatial selection MUST evaluate the primary geometry's
@@ -223,7 +238,8 @@ Structural validation confirms only that the metadata is consistent with the fil
 
 When overviews are declared, also validate the column reference and level-to-LoD
 references. For a supported encoding, validate its metadata, physical schema
-and each LoD's non-null coverage through its effective boundary. A validator
+and each LoD's non-null coverage through its effective boundary, and check that no
+row is empty at a level finer than one at which it is drawn. A validator
 that does not support the encoding MUST report that it could not validate the
 overview representation; it MUST NOT claim full validation of those overviews.
 

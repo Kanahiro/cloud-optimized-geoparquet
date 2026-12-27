@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use arrow::array::{Array, StructArray};
+use arrow::array::{Array, AsArray, StructArray};
 use arrow::datatypes::{DataType, Field, Fields};
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
 use parquet::arrow::parquet_to_arrow_schema;
@@ -264,19 +264,34 @@ pub fn check(path: &Path) -> Result<Report> {
                 .as_ref()
                 .is_some_and(OverviewsMeta::is_supported)
     }) {
-        if let Err(error) = validate_lod_coverage(
+        match validate_lod_coverage(
             path,
             lod,
             geometry_family(&primary_col.geometry_types).unwrap(),
         ) {
-            errors.push(format!("{error:#}"));
+            // A row never becomes empty again at a finer level, so blank
+            // levels are the coarsest ones. The final level may be blank.
+            Ok(drawn) => {
+                let blank = drawn.iter().take_while(|drawn| !**drawn).count();
+                if blank > 0 && blank < drawn.len() {
+                    warnings.push(format!(
+                        "the {blank} coarsest level(s) draw nothing: every overview is empty"
+                    ));
+                }
+            }
+            Err(error) => errors.push(format!("{error:#}")),
         }
     }
     Ok(report)
 }
 
 /// Validate every overview coordinate and part without reading primary WKB pages.
-fn validate_lod_coverage(path: &Path, lod_meta: &LodMeta, family: GeometryFamily) -> Result<()> {
+/// Returns whether each level has any non-empty overview.
+fn validate_lod_coverage(
+    path: &Path,
+    lod_meta: &LodMeta,
+    family: GeometryFamily,
+) -> Result<Vec<bool>> {
     let overviews = lod_meta.overviews.as_ref().unwrap();
     let file = File::open(path)?;
     let metadata = ArrowReaderMetadata::load(&file, Default::default())?;
@@ -304,6 +319,7 @@ fn validate_lod_coverage(path: &Path, lod_meta: &LodMeta, family: GeometryFamily
         .num_threads(workers)
         .build()?;
     let count = metadata.metadata().num_row_groups();
+    let mut drawn = vec![false; lod_meta.levels.len()];
     for first in (0..count).step_by(workers) {
         let last = (first + workers).min(count);
         let results = pool.install(|| {
@@ -317,10 +333,12 @@ fn validate_lod_coverage(path: &Path, lod_meta: &LodMeta, family: GeometryFamily
         // Rayon preserves indexed order, so the earliest invalid group is
         // reported even if a later group finishes first.
         for result in results {
-            result?;
+            for (level, group_drawn) in drawn.iter_mut().zip(result?) {
+                *level |= group_drawn;
+            }
         }
     }
-    Ok(())
+    Ok(drawn)
 }
 
 fn validate_row_group(
@@ -330,8 +348,9 @@ fn validate_row_group(
     lod_meta: &LodMeta,
     family: GeometryFamily,
     group: usize,
-) -> Result<()> {
+) -> Result<Vec<bool>> {
     let overviews = lod_meta.overviews.as_ref().unwrap();
+    let mut level_drawn = vec![false; lod_meta.levels.len()];
     let batches =
         ParquetRecordBatchReaderBuilder::new_with_metadata(File::open(path)?, metadata.clone())
             .with_projection(projection.clone())
@@ -388,8 +407,28 @@ fn validate_row_group(
                 .with_context(|| format!("row group {group}, row {row}, LoD {lod}"))?;
             }
         }
+        // An empty overview defers a row to a finer level. Once drawn, it stays.
+        let mut row_drawn = vec![false; batch.num_rows()];
+        for (index, level) in lod_meta.levels.iter().enumerate() {
+            if group as i64 > level.row_group_end {
+                continue;
+            }
+            let values = lod_meta
+                .lod_for_level(index)
+                .and_then(|lod| root.column_by_name(lod)?.as_list_opt::<i32>())
+                .context("missing LoD for a covered level")?;
+            for (row, drawn) in row_drawn.iter_mut().enumerate() {
+                let empty = values.value_length(row) == 0;
+                anyhow::ensure!(
+                    !(empty && *drawn),
+                    "row group {group}, row {row} is drawn at a coarser level but empty at level {index}"
+                );
+                *drawn |= !empty;
+                level_drawn[index] |= !empty;
+            }
+        }
     }
-    Ok(())
+    Ok(level_drawn)
 }
 
 /// Check the physical `quantized_geoarrow` schema of the declared overview column.

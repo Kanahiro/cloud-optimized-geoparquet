@@ -42,8 +42,8 @@ The converter, validator, and reader require planar edges. They reject Parquet
 The writer produces the optional [quantized rendering geometries](https://github.com/Kanahiro/cloud-optimized-geoparquet/blob/spec-v3.0.0/SPEC.md#geometry-representation).
 The base layout remains `geo.lod`, without an independent version. Eligible
 line/polygon tables receive nested `quantized_geoarrow` int32 XY overviews; the primary geometry
-and source attributes remain unchanged. Null or empty geometries receive empty
-overview values that render nothing. Mixed-family tables use the base layout.
+and source attributes remain unchanged. Null or empty geometries, and features
+too small to draw at a level, receive empty overview values that render nothing. Mixed-family tables use the base layout.
 Existing `overviews` attributes are preserved; generated overviews use
 a distinct column name recorded in the metadata.
 
@@ -115,8 +115,10 @@ Other options:
   features (including overview viability checks when overviews are generated),
   the writer folds sparse leading levels into the first level whose cumulative
   count meets the minimum. With rendering overviews, every requested resolution
-  remains in `geo.lod` and gets an overview; leading levels share the root's
-  row-group prefix. Without overviews, omitted resolutions are not emitted.
+  at which some feature can be drawn remains in `geo.lod` and gets an overview;
+  leading levels share the root's row-group prefix, and features too small for a
+  level have empty overviews there. Coarser resolutions, which would draw
+  nothing, are not emitted. Without overviews, folded resolutions are not emitted.
   If the entire dataset has fewer rows, all rows are stored in the finest
   requested tier. Applies to all geometry families and both resolution options;
   later tiers have no minimum. Set to `1` to disable folding.
@@ -431,7 +433,9 @@ without `geo.lod` may be valid GeoParquet, but fails this check.
   geometry, and every level is assigned to exactly one LoD;
 - for `quantized_geoarrow` overviews: per-LoD metadata, the physical schema
   (standard Parquet LISTs, no `geoarrow.*` extension names), non-null coverage
-  through each LoD's effective boundary, and every overview geometry.
+  through each LoD's effective boundary, every overview geometry, and that no
+  row is empty at a level finer than one at which it is drawn. Leading levels
+  that draw nothing are reported as a warning.
 
 Overviews in other encodings are reported as not validated without failing the
 file. Exits non-zero on failure.

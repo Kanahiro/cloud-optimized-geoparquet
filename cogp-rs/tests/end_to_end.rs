@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, BinaryArray, Float64Array, Int32Array, ListArray, RecordBatch, StringArray,
-    StructArray,
+    Array, ArrayRef, AsArray, BinaryArray, Float64Array, Int32Array, ListArray, RecordBatch,
+    StringArray, StructArray,
 };
 use arrow::datatypes::{DataType, Field, Fields, Schema};
 use cogp::convert::{ConvertArgs, GeoParquetVersion, PriorityColumnOrder};
@@ -1360,13 +1360,14 @@ fn cli_defaults_write_page_indexes() {
     );
     let reader = Reader::open(&output).unwrap();
     assert_eq!(reader.parquet_metadata().file_metadata().num_rows(), 40);
-    assert_eq!(reader.levels().len(), 18);
-    assert_eq!(reader.lod_meta().overviews.as_ref().unwrap().lods.len(), 18);
+    // No polygon can be drawn at z0 or z1, so the file starts at z2.
+    assert_eq!(reader.levels().len(), 16);
+    assert_eq!(reader.lod_meta().overviews.as_ref().unwrap().lods.len(), 16);
     assert_eq!(reader.num_row_groups(), 1);
     assert!(reader.levels().iter().all(|level| level.row_group_end == 0));
     // z17 is one pixel of a 512-pixel tile, converted to CRS84 degrees.
     assert!(
-        (reader.levels()[17].resolution - 40_075_016.685_578_49 / (512.0 * 131_072.0 * 111_320.0))
+        (reader.levels()[15].resolution - 40_075_016.685_578_49 / (512.0 * 131_072.0 * 111_320.0))
             .abs()
             < 1e-12
     );
@@ -1533,7 +1534,8 @@ fn root_minimum_is_applied_after_overview_viability() {
             .iter()
             .map(|level| level.resolution)
             .collect::<Vec<_>>(),
-        vec![16.0, 4.0, 1.0, 0.25]
+        vec![4.0, 1.0, 0.25],
+        "no line can be drawn at 16"
     );
     assert_eq!(reader.row_groups_up_to_resolution(1000.0), 0..1);
     assert_eq!(reader.parquet_metadata().row_group(0).num_rows(), 2);
@@ -1549,9 +1551,16 @@ fn root_minimum_is_applied_after_overview_viability() {
         .as_any()
         .downcast_ref::<StructArray>()
         .unwrap();
-    // The first two resolutions remain declared even though no geometry enters
-    // until the third; the latter two contain usable renderings.
-    for lod in ["l2", "l3"] {
+    // Folding shares the root row group, but only the first line can be drawn
+    // at resolution 4; the finer two contain usable renderings of both.
+    let coarse = overviews.column_by_name("l0").unwrap();
+    let coarse = coarse.as_any().downcast_ref::<ListArray>().unwrap();
+    assert_eq!(coarse.null_count(), 0);
+    assert_eq!(
+        (0..2).filter(|&row| coarse.value_length(row) > 0).count(),
+        1
+    );
+    for lod in ["l1", "l2"] {
         let lod = overviews
             .column_by_name(lod)
             .unwrap()
@@ -1628,10 +1637,10 @@ fn convert_preserves_refinement_without_new_features() {
             .iter()
             .map(|level| level.resolution)
             .collect::<Vec<_>>(),
-        vec![256.0, 8.0, 4.0, 1.0, 0.5]
+        vec![8.0, 4.0, 1.0, 0.5]
     );
     assert_eq!(reader.num_row_groups(), 1);
-    for index in 0..5 {
+    for index in 0..4 {
         assert_eq!(reader.row_groups_up_to_level(index), 0..1);
         assert_eq!(
             reader.row_groups_in_level(index),
@@ -1663,8 +1672,82 @@ fn convert_preserves_refinement_without_new_features() {
             .unwrap()
             .value_length(0)
     };
-    assert_eq!(coordinate_count("l1"), 2);
-    assert_eq!(coordinate_count("l4"), 3);
+    assert_eq!(coordinate_count("l0"), 2);
+    assert_eq!(coordinate_count("l3"), 3);
+}
+
+#[test]
+fn a_row_drawn_at_a_level_cannot_be_empty_at_a_finer_one() {
+    let tmp = TempDir::new("blank-lod");
+    let input = tmp.path().join("input.parquet");
+    let output = tmp.path().join("output.parquet");
+    write_line_input(&input, &[vec![(0.4, 0.4), (50.4, 3.4), (100.4, 0.4)]]);
+    let mut args = convert_args(&input, &output);
+    args.resolution = vec![8.0, 1.0];
+    cogp::convert::run(args).unwrap();
+    let report = cogp::validate::check(&output).unwrap();
+    assert!(
+        report.is_valid() && report.warnings.is_empty(),
+        "{report:?}"
+    );
+
+    let reader = Reader::open(&output).unwrap();
+    let batch = reader
+        .sync_batch_reader(File::open(&output).unwrap(), &[0])
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let check_with_blank = |blank: &str| {
+        let index = batch.schema().index_of("overviews").unwrap();
+        let (fields, mut lods, nulls) = batch.column(index).as_struct().clone().into_parts();
+        let lod = fields.iter().position(|f| f.name() == blank).unwrap();
+        let DataType::List(element) = fields[lod].data_type() else {
+            unreachable!()
+        };
+        lods[lod] = Arc::new(ListArray::new(
+            element.clone(),
+            arrow::buffer::OffsetBuffer::new_zeroed(batch.num_rows()),
+            arrow::array::new_empty_array(element.data_type()),
+            None,
+        ));
+        let mut columns = batch.columns().to_vec();
+        columns[index] = Arc::new(StructArray::new(fields, lods, nulls));
+        let blanked = tmp.path().join(format!("{blank}.parquet"));
+        let mut writer =
+            ArrowWriter::try_new(File::create(&blanked).unwrap(), batch.schema(), None).unwrap();
+        writer
+            .write(&RecordBatch::try_new(batch.schema(), columns).unwrap())
+            .unwrap();
+        let geo = serde_json::to_string(reader.geo_meta()).unwrap();
+        writer.append_key_value_metadata(KeyValue::new("geo".into(), geo));
+        writer.close().unwrap();
+        cogp::validate::check(&blanked).unwrap()
+    };
+    // Deferring the only row leaves a level that draws nothing.
+    let report = check_with_blank("l0");
+    assert!(report.is_valid(), "{:?}", report.errors);
+    assert!(report.warnings.iter().any(|w| w.contains("draw nothing")));
+    let report = check_with_blank("l1");
+    assert!(report.errors.iter().any(|e| e.contains("empty at level 1")));
+}
+
+#[test]
+fn a_file_without_drawable_features_keeps_only_the_final_level() {
+    let tmp = TempDir::new("nothing-drawable");
+    let input = tmp.path().join("input.parquet");
+    let output = tmp.path().join("output.parquet");
+    write_line_input(&input, &[vec![], vec![]]);
+    let mut args = convert_args(&input, &output);
+    args.resolution = vec![8.0, 1.0];
+    cogp::convert::run(args).unwrap();
+    let report = cogp::validate::check(&output).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+    assert!(!report.warnings.iter().any(|w| w.contains("draw nothing")));
+    let reader = Reader::open(&output).unwrap();
+    assert!(reader.has_overviews());
+    assert_eq!(reader.levels().len(), 1);
+    assert_eq!(reader.levels()[0].resolution, 1.0);
 }
 
 #[test]
