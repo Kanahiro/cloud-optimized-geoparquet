@@ -241,7 +241,7 @@ impl Reader {
     }
 
     /// Row groups whose covering-bbox envelope intersects `[xmin, ymin, xmax, ymax]`.
-    /// Uses the Parquet `Double` min/max statistics on the covering bbox sub-columns
+    /// Uses the Parquet `Float` or `Double` min/max statistics on the covering bbox sub-columns
     /// declared by `geo.columns[primary].covering.bbox`. Row groups missing stats
     /// are conservatively kept.
     ///
@@ -281,12 +281,14 @@ impl Reader {
             let dmin = |idx: usize| -> Option<f64> {
                 match rg.column(idx).statistics()? {
                     Statistics::Double(s) => s.min_opt().copied(),
+                    Statistics::Float(s) => s.min_opt().copied().map(f64::from),
                     _ => None,
                 }
             };
             let dmax = |idx: usize| -> Option<f64> {
                 match rg.column(idx).statistics()? {
                     Statistics::Double(s) => s.max_opt().copied(),
+                    Statistics::Float(s) => s.max_opt().copied().map(f64::from),
                     _ => None,
                 }
             };
@@ -626,32 +628,22 @@ mod tests {
         assert_eq!(r.row_groups_up_to_resolution(1e9), 0..2);
     }
 
-    fn bbox_fixture(statistics: EnabledStatistics) -> bytes::Bytes {
+    fn bbox_fixture(statistics: EnabledStatistics, coordinate: DataType) -> bytes::Bytes {
         let bbox_fields = Fields::from(vec![
-            Field::new("xmin", DataType::Float64, false),
-            Field::new("ymin", DataType::Float64, false),
-            Field::new("xmax", DataType::Float64, false),
-            Field::new("ymax", DataType::Float64, false),
+            Field::new("xmin", coordinate.clone(), false),
+            Field::new("ymin", coordinate.clone(), false),
+            Field::new("xmax", coordinate.clone(), false),
+            Field::new("ymax", coordinate.clone(), false),
         ]);
         let schema = Arc::new(Schema::new(vec![Field::new(
             "bbox",
             DataType::Struct(bbox_fields.clone()),
             false,
         )]));
-        let values = vec![0.0, 1.0, 10.0, 11.0, 20.0, 21.0];
-        let bbox: ArrayRef = Arc::new(
-            StructArray::try_new(
-                bbox_fields,
-                vec![
-                    Arc::new(Float64Array::from(values.clone())),
-                    Arc::new(Float64Array::from(values.clone())),
-                    Arc::new(Float64Array::from(values.clone())),
-                    Arc::new(Float64Array::from(values)),
-                ],
-                None,
-            )
-            .unwrap(),
-        );
+        let values = Float64Array::from(vec![0.0, 1.0, 10.0, 11.0, 20.0, 21.0]);
+        let values = arrow::compute::cast(&values, &coordinate).unwrap();
+        let bbox: ArrayRef =
+            Arc::new(StructArray::try_new(bbox_fields, vec![values; 4], None).unwrap());
         let batch = RecordBatch::try_new(schema.clone(), vec![bbox]).unwrap();
         let props = WriterProperties::builder()
             .set_statistics_enabled(statistics)
@@ -705,17 +697,34 @@ mod tests {
 
     #[test]
     fn bbox_batch_reader_lazily_prunes_pages() {
-        let bytes = bbox_fixture(EnabledStatistics::Page);
-        let reader = Reader::try_new(bytes.clone()).unwrap();
-        // Construction remains footer-only; indexes are fetched by the bbox
-        // read below rather than retained for unrelated future queries.
-        assert!(reader.parquet_metadata().page_index().is_none());
-        let rows = reader
-            .sync_batch_reader_with_bbox(bytes, &[0], [9.0, 9.0, 12.0, 12.0])
-            .unwrap()
-            .map(|batch| batch.unwrap().num_rows())
-            .sum::<usize>();
-        assert_eq!(rows, 2);
+        for coordinate in [DataType::Float32, DataType::Float64] {
+            let bytes = bbox_fixture(EnabledStatistics::Page, coordinate);
+            let reader = Reader::try_new(bytes.clone()).unwrap();
+            // Construction remains footer-only; indexes are fetched by the bbox
+            // read below rather than retained for unrelated future queries.
+            assert!(reader.parquet_metadata().page_index().is_none());
+            let rows = reader
+                .sync_batch_reader_with_bbox(bytes, &[0], [9.0, 9.0, 12.0, 12.0])
+                .unwrap()
+                .map(|batch| batch.unwrap().num_rows())
+                .sum::<usize>();
+            assert_eq!(rows, 2);
+        }
+    }
+
+    #[test]
+    fn bbox_statistics_prune_row_groups() {
+        for coordinate in [DataType::Float32, DataType::Float64] {
+            let bytes = bbox_fixture(EnabledStatistics::Chunk, coordinate);
+            let reader = Reader::try_new(bytes).unwrap();
+            assert_eq!(
+                reader.row_groups_intersecting_bbox([9.0, 9.0, 12.0, 12.0]),
+                [0]
+            );
+            assert!(reader
+                .row_groups_intersecting_bbox([22.0, 22.0, 30.0, 30.0])
+                .is_empty());
+        }
     }
 
     #[cfg(feature = "async")]
@@ -723,7 +732,7 @@ mod tests {
     fn async_bbox_stream_lazily_prunes_pages() {
         use futures::{executor::block_on, StreamExt};
 
-        let bytes = bbox_fixture(EnabledStatistics::Page);
+        let bytes = bbox_fixture(EnabledStatistics::Page, DataType::Float32);
         let reader = Reader::try_new(bytes.clone()).unwrap();
         let rows = block_on(async move {
             let source = TestAsyncReader {
@@ -745,7 +754,7 @@ mod tests {
 
     #[test]
     fn bbox_batch_reader_falls_back_without_page_index() {
-        let bytes = bbox_fixture(EnabledStatistics::Chunk);
+        let bytes = bbox_fixture(EnabledStatistics::Chunk, DataType::Float32);
         let reader = Reader::try_new(bytes.clone()).unwrap();
         let rows = reader
             .sync_batch_reader_with_bbox(bytes, &[0], [9.0, 9.0, 12.0, 12.0])

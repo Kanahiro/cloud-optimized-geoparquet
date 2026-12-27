@@ -1,6 +1,6 @@
 use anyhow::{anyhow, bail, Context, Result};
 use arrow::array::{
-    Array, ArrayRef, BinaryArray, Float64Array, GenericBinaryArray, LargeBinaryArray,
+    Array, ArrayRef, BinaryArray, Float32Array, Float64Array, GenericBinaryArray, LargeBinaryArray,
     LargeStringArray, ListArray, OffsetSizeTrait, RecordBatch, StringArray, StructArray,
 };
 use arrow::compute::{cast, concat, interleave, rank, SortOptions};
@@ -1212,10 +1212,27 @@ fn bbox_child_fields(with_z: bool) -> Fields {
     };
     names
         .iter()
-        .map(|&name| Field::new(name, DataType::Float64, true))
+        .map(|&name| Field::new(name, DataType::Float32, true))
         .collect()
 }
 
+/// Largest `f32` not above `value`, so a rounded minimum never excludes it.
+fn f32_floor(value: f64) -> f32 {
+    let rounded = value as f32;
+    if f64::from(rounded) > value {
+        rounded.next_down()
+    } else {
+        rounded
+    }
+}
+
+/// Smallest `f32` not below `value`, so a rounded maximum never excludes it.
+fn f32_ceil(value: f64) -> f32 {
+    -f32_floor(-value)
+}
+
+/// Generated coverings store FLOAT bounds rounded outward: they only prune, and
+/// DOUBLE bounds can outweigh the geometry of a point file.
 fn build_bbox_struct(
     rows: &[u32],
     bboxes: &[Bbox],
@@ -1223,25 +1240,25 @@ fn build_bbox_struct(
     nulls: Option<NullBuffer>,
 ) -> Result<StructArray> {
     let with_z = !z_ranges.is_empty();
-    let xy = |coordinate: fn(&Bbox) -> f64| -> ArrayRef {
-        Arc::new(Float64Array::from_iter(rows.iter().map(|&row| {
+    let xy = |coordinate: fn(&Bbox) -> f32| -> ArrayRef {
+        Arc::new(Float32Array::from_iter(rows.iter().map(|&row| {
             let bbox = &bboxes[row as usize];
             (!bbox.is_empty()).then(|| coordinate(bbox))
         })))
     };
-    let z = |axis| -> ArrayRef {
-        Arc::new(Float64Array::from_iter(
+    let z = |axis: usize, round: fn(f64) -> f32| -> ArrayRef {
+        Arc::new(Float32Array::from_iter(
             rows.iter()
-                .map(|&row| z_ranges[row as usize].map(|z| z[axis])),
+                .map(|&row| z_ranges[row as usize].map(|z| round(z[axis]))),
         ))
     };
-    let mut columns = vec![xy(|b| b.xmin), xy(|b| b.ymin)];
+    let mut columns = vec![xy(|b| f32_floor(b.xmin)), xy(|b| f32_floor(b.ymin))];
     if with_z {
-        columns.push(z(0));
+        columns.push(z(0, f32_floor));
     }
-    columns.extend([xy(|b| b.xmax), xy(|b| b.ymax)]);
+    columns.extend([xy(|b| f32_ceil(b.xmax)), xy(|b| f32_ceil(b.ymax))]);
     if with_z {
-        columns.push(z(1));
+        columns.push(z(1, f32_ceil));
     }
     // Empty WKB still has a valid parent struct. Only a null geometry lacks one.
     Ok(StructArray::try_new(
@@ -1323,7 +1340,7 @@ impl<'a> CoverCoordinate<'a> {
             Some(
                 self.array
                     .as_any()
-                    .downcast_ref::<arrow_array::Float32Array>()
+                    .downcast_ref::<Float32Array>()
                     .unwrap()
                     .value(row) as f64,
             )
@@ -2638,6 +2655,27 @@ mod tests {
             xmax,
             ymax,
         }
+    }
+
+    #[test]
+    fn f32_bounds_round_outward() {
+        for value in [
+            0.0,
+            0.5,
+            0.1,
+            -0.1,
+            139.767_125,
+            -139.767_125,
+            1e-50,
+            1e300,
+            -1e300,
+        ] {
+            let (low, high) = (f32_floor(value), f32_ceil(value));
+            assert!(f64::from(low) <= value && value <= f64::from(high));
+            // No tighter bound exists, and representable values stay exact.
+            assert!(low == high || low.next_up() == high);
+        }
+        assert_eq!((f32_floor(0.5), f32_ceil(0.5)), (0.5, 0.5));
     }
 
     #[test]

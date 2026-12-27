@@ -384,7 +384,7 @@ fn convert_reader_validate_pipeline() {
     assert_eq!(total_rows, 40, "all input rows must survive convert");
 
     // Bbox struct must be present in the output schema and be a non-nullable
-    // struct of four f64 children.
+    // struct of four f32 children.
     let schema = batches[0].schema();
     let bbox_field = schema.field_with_name("bbox").unwrap();
     match bbox_field.data_type() {
@@ -392,7 +392,7 @@ fn convert_reader_validate_pipeline() {
             let names: Vec<&str> = fs.iter().map(|f| f.name().as_str()).collect();
             assert_eq!(names, vec!["xmin", "ymin", "xmax", "ymax"]);
             for f in fs.iter() {
-                assert_eq!(f.data_type(), &DataType::Float64);
+                assert_eq!(f.data_type(), &DataType::Float32);
             }
         }
         other => panic!("bbox must be a struct, got {other:?}"),
@@ -486,7 +486,7 @@ fn geoparquet_version_selects_the_geometry_type_whatever_the_input() {
 #[test]
 fn converts_binary_view_with_z_covering_and_geometry_nullability() {
     use arrow::array::{AsArray, BinaryViewArray};
-    use arrow::datatypes::Float64Type;
+    use arrow::datatypes::Float32Type;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use serde_json::json;
 
@@ -548,11 +548,11 @@ fn converts_binary_view_with_z_covering_and_geometry_nullability() {
             let zmin = bbox
                 .column_by_name("zmin")
                 .unwrap()
-                .as_primitive::<Float64Type>();
+                .as_primitive::<Float32Type>();
             let zmax = bbox
                 .column_by_name("zmax")
                 .unwrap()
-                .as_primitive::<Float64Type>();
+                .as_primitive::<Float32Type>();
             for (row, geometry) in geometry.iter().enumerate() {
                 if let Some(wkb) = geometry {
                     assert!(bbox.is_valid(row));

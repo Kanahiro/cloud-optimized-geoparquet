@@ -226,7 +226,8 @@ The output file:
   columns in that version's Parquet type;
 - trusts and preserves an existing `covering.bbox`, regardless of column name;
 - if no covering exists, appends one with a collision-free name (`bbox`, `bbox_`, ...)
-  and Z bounds when coordinates have Z values;
+  and Z bounds when coordinates have Z values; its bounds are `FLOAT`, rounded outward
+  so that pruning never drops a feature;
 - preserves the file-level bbox when supplied and includes Z bounds when it computes one;
 - emits one or more row groups per level, written in coarse-to-fine order;
 - writes `geo.lod` metadata listing the `row_group_end` and `resolution` of each level,

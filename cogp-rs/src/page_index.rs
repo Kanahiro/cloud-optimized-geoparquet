@@ -177,21 +177,27 @@ fn prune_pages(
     offset: &OffsetIndexMetaData,
     query: [f64; 4],
 ) {
-    let ColumnIndexMetaData::DOUBLE(column) = column else {
-        return;
+    // GeoParquet coverings are either FLOAT or DOUBLE.
+    let bounds: Vec<(f64, f64)> = match column {
+        ColumnIndexMetaData::DOUBLE(column) => column
+            .min_values()
+            .iter()
+            .copied()
+            .zip(column.max_values().iter().copied())
+            .collect(),
+        ColumnIndexMetaData::FLOAT(column) => column
+            .min_values()
+            .iter()
+            .zip(column.max_values())
+            .map(|(&min, &max)| (min.into(), max.into()))
+            .collect(),
+        _ => return,
     };
     let locations = offset.page_locations();
-    let page_count = column
-        .min_values()
-        .len()
-        .min(column.max_values().len())
-        .min(locations.len());
-    for page_index in 0..page_count {
+    for (page_index, &(min, max)) in bounds.iter().enumerate().take(locations.len()) {
         if column.is_null_page(page_index) {
             continue;
         }
-        let min = column.min_values()[page_index];
-        let max = column.max_values()[page_index];
         if !request.leaf.misses(min, max, query) {
             continue;
         }
