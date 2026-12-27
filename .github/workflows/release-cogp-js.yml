@@ -51,10 +51,12 @@ jobs:
       # Trusted Publishing: npm exchanges this workflow's OIDC token for a
       # short-lived publish credential and attaches provenance automatically.
       # The adapter depends on this reader version, so publish the reader first.
-      - run: npm publish
+      # Skip versions already on npm, so a release that failed between the two
+      # packages can be run again.
+      - run: npm view "@cogp/reader@$(node -p "require('./package.json').version")" version || npm publish
         working-directory: js/packages/reader
       # pnpm pack rewrites workspace:^ to the published reader version.
       - run: pnpm pack
         working-directory: js/packages/maplibre
-      - run: npm publish ./cogp-maplibre-*.tgz --access public
+      - run: npm view "@cogp/maplibre@$(node -p "require('./package.json').version")" version || npm publish ./cogp-maplibre-*.tgz --access public
         working-directory: js/packages/maplibre
