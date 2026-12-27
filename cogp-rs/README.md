@@ -194,6 +194,9 @@ gives each level roughly the detail of the next finer one.
   `--priority-column`) enters and is drawn as that square. At finer levels its
   square shrinks until its own shape is large enough. Primary geometries are
   unaffected. The default keeps coarse levels from being crowded by tiny polygons.
+- `--no-representative-squares` — defer every polygon below the visibility
+  threshold instead. Tiles at middle zooms get smaller where small polygons are
+  dense, but such areas look empty at coarser levels.
 - `--line-thinning-factor` / `--polygon-thinning-factor` (default `4`) — density
   limit for lines and polygons that already meet their visibility threshold.
   The limit averages one feature per `factor²` resolution units, the density

@@ -113,6 +113,11 @@ pub struct ConvertArgs {
     /// smaller polygons to finer levels without changing their geometries.
     #[arg(long, default_value_t = 4.0)]
     pub polygon_visibility_factor: f64,
+    /// Defer every polygon below the visibility threshold, instead of drawing
+    /// some of them early as squares that cover the area of all of them. Tiles
+    /// at middle zooms get smaller, but dense small polygons look empty from afar.
+    #[arg(long)]
+    pub no_representative_squares: bool,
     /// Density limit for lines: on average at most one line per factor²
     /// resolution units, pooled over cells of 16·factor units that hold 256
     /// lines each, counting those of coarser levels. Lines over the limit are
@@ -619,7 +624,7 @@ pub fn run(args: ConvertArgs) -> Result<()> {
                         })?;
                     // A shape that still collapses once it is large enough to
                     // see can be widely scattered, so no square represents it.
-                    let area = if start > 0 && level == 0 {
+                    let area = if start > 0 && level == 0 && !args.no_representative_squares {
                         polygon_area(bytes)? as f32
                     } else {
                         0.0

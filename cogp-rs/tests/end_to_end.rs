@@ -186,6 +186,7 @@ fn convert_args(input: &std::path::Path, output: &std::path::Path) -> ConvertArg
         point_thinning_factor: 4.0,
         line_visibility_factor: 2.0,
         polygon_visibility_factor: 4.0,
+        no_representative_squares: false,
         line_thinning_factor: 4.0,
         polygon_thinning_factor: 4.0,
         priority_column: None,
@@ -1772,6 +1773,15 @@ fn polygons_too_small_to_see_are_represented_by_squares() {
             }
         }
     }
+
+    // Without squares nothing can be drawn at the coarse level, so it is omitted.
+    let mut args = convert_args(&input, &output);
+    args.resolution = vec![0.5, 0.01];
+    args.no_representative_squares = true;
+    cogp::convert::run(args).unwrap();
+    let reader = Reader::open(&output).unwrap();
+    assert_eq!(reader.levels().len(), 1);
+    assert_eq!(reader.levels()[0].resolution, 0.01);
 }
 
 #[test]
