@@ -620,6 +620,16 @@ pub fn run(args: ConvertArgs) -> Result<()> {
                 row += 1;
             }
         }
+        // Coarser than the first drawable feature, every overview would be
+        // empty. Such levels show nothing, so they are not levels of this file.
+        let first = assignment.iter().copied().min().unwrap_or(0);
+        if first > 0 {
+            eprintln!("      omitting {first} coarse level(s) at which no feature can be drawn");
+            resolutions.drain(..first as usize);
+            for level in &mut assignment {
+                *level -= first;
+            }
+        }
     }
     // Keep each feature's rendering entry level: density thinning and root
     // consolidation change physical placement, but not when its geometry
@@ -694,7 +704,12 @@ pub fn run(args: ConvertArgs) -> Result<()> {
             .map(|(level, resolution)| {
                 let params = overview_params(&args, *resolution);
                 let scale = overview_scale(params.tolerance)?;
-                let center = [bounds.xy.cx(), bounds.xy.cy()];
+                // Without any coordinates the bounds have no center.
+                let center = if bounds.xy.is_empty() {
+                    [0.0, 0.0]
+                } else {
+                    [bounds.xy.cx(), bounds.xy.cy()]
+                };
                 Ok(OverviewPlan {
                     id: format!("l{level}"),
                     polygon: matches!(family, Some(GeometryFamily::Polygon)),

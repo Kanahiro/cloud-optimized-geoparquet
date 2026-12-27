@@ -70,7 +70,7 @@ pub(crate) fn validate_value(
     let mut polygon_ends = Vec::new();
     let value = list(array, row)?;
     if value.is_empty() {
-        // Covers a null or empty primary geometry; only the outermost list may be empty.
+        // The row is not drawn at this LoD; only the outermost list may be empty.
         return Ok(());
     }
     match kind {

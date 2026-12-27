@@ -105,19 +105,19 @@ every row through its effective boundary and MUST be null in later row groups.
 Null MUST NOT be used to discard a geometry that collapses during simplification
 or quantization.
 
-A row whose primary geometry is null or empty MUST be represented within the
-coverage by an empty outermost list: a non-null value with no parts, which
-renders nothing. Empty values MUST NOT be used for any other row, including a
-non-empty geometry that collapses during simplification or quantization.
-Readers decode an empty value as an empty geometry of the declared
-`geometry_type`. Every other value is a non-empty rendering geometry.
+An empty overview is an empty outermost list: a non-null value with no parts,
+which renders nothing. [SPEC.md](../SPEC.md#geometry-representation) defines what it
+means and which rows may or must use it. Readers decode an empty value as an empty
+geometry of the declared `geometry_type`. Every other value is a non-empty rendering
+geometry.
 
 Producers SHOULD derive simplification tolerance and quantization scale from
 the finest `resolution` among the levels identified by the LoD's `level_indices`.
 Simplification and quantization MUST be considered together: the resulting integer geometry MUST
 retain valid line or polygon structure, including non-degenerate parts and rings.
 If the chosen parameters collapse or invalidate a geometry, producers must adjust
-the parameters or repair the geometry while preserving the required coverage.
+the parameters, repair the geometry, or leave the overview empty where SPEC.md allows
+it, while preserving the required coverage.
 The primary geometry remains unchanged.
 
 The encoding does not prescribe a Parquet value encoding or compression codec.
@@ -127,8 +127,8 @@ The encoding does not prescribe a Parquet value encoding or compression codec.
 Validate the declared geometry types, transforms, and one-to-one mapping between
 LoD names and struct children. Check the physical types and nullability at each
 nesting level, finite decoded coordinates, ring closure, and geometry structure.
-Confirming that empty values correspond only to null or empty primary
-geometries requires reading the primary geometry.
+Confirming that a row is empty at the final level only when its primary geometry
+is null or empty requires reading the primary geometry.
 Validate row coverage against each LoD's effective boundary as defined in
 [SPEC.md](../SPEC.md#boundaries). Structural validation does not establish visual
 quality or a bound on simplification error.
