@@ -105,13 +105,15 @@ pub struct ConvertArgs {
     #[arg(long, default_value_t = 4.0)]
     pub point_thinning_factor: f64,
     /// Minimum line bbox diagonal in resolution units. The default uses the
-    /// same four-unit visibility scale as points and polygons; this is a
-    /// rendering heuristic, not a guarantee of equal perceived size.
+    /// same four-unit visibility scale as points; this is a rendering
+    /// heuristic, not a guarantee of equal perceived size.
     #[arg(long, default_value_t = 4.0)]
     pub line_visibility_factor: f64,
     /// Minimum polygon bbox diagonal in resolution units. Larger factors defer
-    /// smaller polygons to finer levels without changing their geometries.
-    #[arg(long, default_value_t = 4.0)]
+    /// smaller polygons to finer levels without changing their geometries. The
+    /// squares that represent them have this diagonal, so the default keeps
+    /// them about one resolution unit wide. Larger squares become noticeable.
+    #[arg(long, default_value_t = 1.5)]
     pub polygon_visibility_factor: f64,
     /// Defer every polygon below the visibility threshold, instead of drawing
     /// some of them early as squares that cover the area of all of them. Tiles
@@ -2698,7 +2700,9 @@ mod tests {
         assert_eq!(cli.args.min_root_features, 2048);
         assert_eq!(cli.args.point_thinning_factor, 4.0);
         assert_eq!(cli.args.line_visibility_factor, 4.0);
-        assert_eq!(cli.args.polygon_visibility_factor, 4.0);
+        assert_eq!(cli.args.polygon_visibility_factor, 1.5);
+        // Wider representative squares would be recognizable as squares.
+        assert!(representative_side(1.0, cli.args.polygon_visibility_factor) < 1.1);
         assert_eq!(cli.args.line_thinning_factor, 4.0);
         assert_eq!(cli.args.polygon_thinning_factor, 4.0);
         assert_eq!(cli.args.row_group_size, 262_144);
