@@ -164,9 +164,10 @@ resolutions use its CRS horizontal units; absent CRS means CRS84. Null or
 unrecognized units require explicit `--resolution` values in coordinate units.
 No coordinate reprojection is performed.
 
-All visibility factors default to **4**, a common four-resolution-unit scale.
-This is a rendering heuristic: a point grid width and a geometry bbox diagonal
-are different measures, so the same factor does not guarantee equal visual density.
+The point and line factors default to **4** resolution units and the polygon
+visibility factor to **1.5**. These are rendering heuristics: a point grid width
+and a geometry bbox diagonal are different measures, so the same factor does not
+guarantee equal visual density.
 Factors accept any positive number. Halving every resolution-relative factor
 (including `--simplification-tolerance-factor` and `--min-part-size-factor`)
 gives each level roughly the detail of the next finer one.
@@ -184,7 +185,7 @@ gives each level roughly the detail of the next finer one.
   one Resolution is only a hairline. This is a hard cutoff: a line shorter than the
   threshold is excluded from that level and deferred to a finer one, so a
   coarse-zoom read never fetches sub-resolution lines.
-- `--polygon-visibility-factor` (default `4`) — coarsest level at which a
+- `--polygon-visibility-factor` (default `1.5`) — coarsest level at which a
   Polygon is considered independently meaningful: its bbox diagonal must
   reach `factor · Resolution` of that level. A polygon below the threshold is
   deferred to a finer level. With rendering overviews, a few of them still enter
@@ -193,10 +194,12 @@ gives each level roughly the detail of the next finer one.
   meets the threshold, the highest-priority polygon among them (see
   `--priority-column`) enters and is drawn as that square. At finer levels its
   square shrinks until its own shape is large enough. Primary geometries are
-  unaffected. The default keeps coarse levels from being crowded by tiny polygons.
+  unaffected. A square is `factor / √2` Resolutions wide, about one pixel by
+  default; larger factors make coarse tiles smaller but the squares visible.
 - `--no-representative-squares` — defer every polygon below the visibility
-  threshold instead. Tiles at middle zooms get smaller where small polygons are
-  dense, but such areas look empty at coarser levels.
+  threshold instead. Tiles get smaller where small polygons are dense, but such
+  areas look empty at coarser levels. Combine it with
+  `--polygon-visibility-factor 4` for the smallest tiles at middle zooms.
 - `--line-thinning-factor` / `--polygon-thinning-factor` (default `4`) — density
   limit for lines and polygons that already meet their visibility threshold.
   The limit averages one feature per `factor²` resolution units, the density
