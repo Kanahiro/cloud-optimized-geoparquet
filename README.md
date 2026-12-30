@@ -203,8 +203,8 @@ simplified, quantized overviews for each level. A feature is deferred until
 its simplified geometry survives; where it shares a Row Group with coarser
 features, its overview is empty until then. Resolutions at which no feature can
 be drawn are omitted. Polygons too small to see are not simply hidden: like
-Tippecanoe, the writer lets some of them in early and draws each as a small
-square, so that the squares cover about the same area as all the hidden
+Tippecanoe, the writer lets some of them in early and draws each as a square
+about one pixel wide, so that the squares cover about the same area as all the hidden
 polygons. The square is the overview of that one row. Null and empty geometries get empty overview values, so
 they do not prevent overviews. Primary geometries and attributes are
 never changed.
